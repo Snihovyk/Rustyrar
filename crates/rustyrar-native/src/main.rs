@@ -1317,78 +1317,49 @@ impl RustyRarApp {
     }
 
     #[cfg(windows)]
+    /// Extracts the selection to a temp folder and hands it to a Windows drag.
+    /// It runs on the UI thread, because the mouse button is still held down.
+    #[cfg(windows)]
     fn start_drag_out(&mut self, archive_path: PathBuf) {
-        let entries: Vec<String> = if self.selected.is_empty() {
-            self.listing.as_ref().map(|l| l.entries.iter().filter(|e| !e.is_dir).map(|e| e.path.clone()).collect()).unwrap_or_default()
-        } else {
-            self.selected.iter().cloned().collect()
-        };
-        if entries.is_empty() { return; }
-        let temp_dir = std::env::temp_dir().join("RustyRAR").join("drag").join(std::process::id().to_string());
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        let _ = std::fs::create_dir_all(&temp_dir);
-
-        let disk_paths: Vec<PathBuf> = entries.iter().map(|e| {
-            let rel = e.replace('/', "\\");
-            temp_dir.join(rel)
-        }).collect();
-
-        self.cancel = CancelToken::new();
-        self.drag_out_active = true;
-        self.drag_out_ready = None;
-        let cancel = self.cancel.clone();
-        let shared = self.shared.clone();
-        let password = if self.archive_password.is_empty() { None } else { Some(self.archive_password.clone()) };
-        // Zip bomb check.
-        if let Some(ratio) = self.zip_bomb_ratio(&archive_path) {
-            let mut s = self.shared.lock().unwrap();
-            s.status = format!("Possible zip bomb ({}:1). Drag aborted.", ratio);
-            s.had_error = true;
-            s.done = true;
+        let entries = self.selection_for_extract();
+        if entries.is_empty() {
             return;
         }
-        let lang = self.language;
-        {
-            let mut s = shared.lock().unwrap();
-            s.busy = true;
-            s.done = false;
-            s.had_error = false;
-            s.progress_pct = 0.0;
-            s.files_done = 0;
-            s.files_total = 0;
-            s.bytes_done = 0;
-            s.bytes_total = 0;
-            s.speed_mb_s = 0.0;
-            s.eta_ms = None;
-            s.elapsed_ms = 0;
-            s.current_file.clear();
-            s.status = "Preparing drag...".to_owned();
-            s.drag_out_files = None;
+        if let Some(ratio) = self.zip_bomb_ratio(&archive_path) {
+            self.toast = Some(format!("Possible zip bomb ({}:1). Drag aborted.", ratio));
+            return;
         }
-        thread::spawn(move || {
-            let tracker = Self::make_tracker("extract", shared.clone());
-            let opts = ExtractOptions {
-                archive_path,
-                target: ExtractTarget::Custom(temp_dir.clone()),
-                password,
-                selected_entries: entries,
-                overwrite: true,
-            };
-            let res = extract_archive(&opts, 0, &tracker, &cancel);
-            let ok = res.is_ok();
-            let err_msg = res.err().map(|e| e.to_string());
-            let mut s = shared.lock().unwrap();
-            s.busy = false;
-            s.done = true;
-            s.had_error = !ok;
-            if ok {
-                s.progress_pct = 100.0;
-                s.status = i18n::tr(lang, "The files are ready.").to_owned();
-                s.drag_out_files = Some(disk_paths);
-            } else if let Some(e) = err_msg {
-                s.status = e;
-            }
-        });
+        let temp_dir = drag_temp_dir();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let password = if self.archive_password.is_empty() { None } else { Some(self.archive_password.clone()) };
+        let opts = ExtractOptions {
+            archive_path,
+            target: ExtractTarget::Custom(temp_dir.clone()),
+            password,
+            selected_entries: entries.clone(),
+            overwrite: true,
+        };
+        let tracker = Self::make_tracker("extract", self.shared.clone());
+        self.cancel = CancelToken::new();
+        if let Err(e) = extract_archive(&opts, 0, &tracker, &self.cancel) {
+            self.toast = Some(e.to_string());
+            return;
+        }
+        // Only plain relative names, so a drag never points outside the temp folder.
+        let files: Vec<PathBuf> = entries
+            .iter()
+            .map(|e| PathBuf::from(e.trim_end_matches('/').replace('/', "\\")))
+            .filter(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+            .map(|p| temp_dir.join(p))
+            .filter(|p| p.exists())
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        if let Err(e) = drag_out::do_drag(&files) {
+            self.toast = Some(e);
+        }
     }
 
     fn settings_file() -> Option<PathBuf> {
@@ -2250,21 +2221,7 @@ impl RustyRarApp {
                 self.go_to_dir(String::new());
             }
             #[cfg(windows)]
-            (Action::DragOut, Some(a)) => {
-                if let Some(files) = self.drag_out_ready.take() {
-                    if let Err(e) = drag_out::do_drag(&files) {
-                        let dir = drag_temp_dir();
-                        self.toast = Some(i18n::trf(
-                            self.language,
-                            "Drop failed: {}. The files are in {}.",
-                            &[&e, &dir.to_string_lossy()],
-                        ));
-                        self.drag_out_ready = Some(files);
-                    }
-                } else {
-                    self.start_drag_out(a);
-                }
-            }
+            (Action::DragOut, Some(a)) => self.start_drag_out(a),
             _ => {}
         }
     }
@@ -2613,7 +2570,21 @@ impl RustyRarApp {
             }
         }
         if let (Some(start), Some(pos)) = (self.drag_start, pointer) {
-            if down {
+            let pressed_row = row_rects
+                .iter()
+                .find(|(rect, _)| rect.contains(start))
+                .map(|(_, path)| path.clone());
+            let modified = ui.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl);
+            if let Some(path) = pressed_row.filter(|_| cfg!(windows) && down && !modified) {
+                if ready && start.distance(pos) > 6.0 {
+                    if !self.selected.contains(&path) {
+                        self.selected = std::iter::once(path.clone()).collect();
+                        self.select_anchor = Some(path);
+                    }
+                    self.drag_start = None;
+                    action = Some(Action::DragOut);
+                }
+            } else if down {
                 let box_rect = egui::Rect::from_two_pos(start, pos);
                 if box_rect.width() > 3.0 || box_rect.height() > 3.0 {
                     let mut next = self.drag_base.clone();

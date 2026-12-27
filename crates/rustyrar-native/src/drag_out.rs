@@ -69,7 +69,10 @@ struct DropSource {
 // GUIDs
 const IID_IDATAOBJECT: [u8;16] = [0x0e,0x01,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46];
 
-unsafe extern "system" fn qs(_this: *mut core::ffi::c_void, _riid: *const [u8;16], _ppv: *mut *mut core::ffi::c_void) -> HRESULT { -2147467262 }
+unsafe extern "system" fn qs(_this: *mut core::ffi::c_void, _riid: *const [u8;16], ppv: *mut *mut core::ffi::c_void) -> HRESULT {
+    if !ppv.is_null() { *ppv = std::ptr::null_mut(); }
+    -2147467262
+}
 unsafe extern "system" fn addref(this: *mut core::ffi::c_void) -> ULONG {
     let ds = this as *mut DropSource;
     (*ds).refcount.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
@@ -80,8 +83,11 @@ unsafe extern "system" fn release(this: *mut core::ffi::c_void) -> ULONG {
     if c == 0 { let _ = Box::from_raw(ds); }
     c
 }
-unsafe extern "system" fn qcd(_this: *mut core::ffi::c_void, _esc: i32, _ks: u32) -> HRESULT { 0 }
-unsafe extern "system" fn gf(_this: *mut core::ffi::c_void, _eff: u32) -> HRESULT { 0 }
+// Cancel on Escape, drop when the left button is released.
+unsafe extern "system" fn qcd(_this: *mut core::ffi::c_void, esc: i32, keys: u32) -> HRESULT {
+    if esc != 0 { 0x0004_0101 } else if keys & 1 == 0 { 0x0004_0100 } else { 0 }
+}
+unsafe extern "system" fn gf(_this: *mut core::ffi::c_void, _eff: u32) -> HRESULT { 0x0004_0102 }
 
 static DS_VTABLE: IDropSourceVtbl = IDropSourceVtbl {
     query_interface: qs,
@@ -112,7 +118,6 @@ unsafe extern "system" {
 const CF_HDROP: u16 = 15;
 const TYMED_HGLOBAL: u32 = 1;
 const DROPEFFECT_COPY: u32 = 1;
-const DROPEFFECT_MOVE: u32 = 2;
 
 pub fn do_drag(files: &[PathBuf]) -> Result<(), String> {
     unsafe {
@@ -151,7 +156,7 @@ pub fn do_drag(files: &[PathBuf]) -> Result<(), String> {
 
         OleInitialize(std::ptr::null_mut());
         let mut effect: u32 = 0;
-        let hr = DoDragDrop(pdo, src, DROPEFFECT_COPY | DROPEFFECT_MOVE, &mut effect);
+        let hr = DoDragDrop(pdo, src, DROPEFFECT_COPY, &mut effect);
         OleUninitialize();
 
         let release = (*(*vtbl)).release;
