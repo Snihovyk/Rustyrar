@@ -36,6 +36,11 @@ pub fn detect_by_extension(path: &Path) -> Result<ArchiveFormat, RustyRarError> 
         .extension()
         .and_then(|s| s.to_str())
     {
+        Some(
+            "iso" | "cab" | "xz" | "txz" | "bz2" | "tbz" | "tbz2" | "wim" | "swm" | "esd" | "msi"
+            | "arj" | "lzh" | "lha" | "lzma" | "z" | "taz" | "rpm" | "deb" | "cpio" | "dmg" | "img"
+            | "vhd" | "vhdx" | "vmdk" | "squashfs" | "chm" | "xar" | "pkg" | "udf",
+        ) => Ok(ArchiveFormat::Other),
         Some("zip") => Ok(ArchiveFormat::Zip),
         Some("7z") => Ok(ArchiveFormat::SevenZ),
         Some("rar") => Ok(ArchiveFormat::Rar),

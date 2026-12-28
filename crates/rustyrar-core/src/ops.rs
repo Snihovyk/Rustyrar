@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::detect::{archive_folder_stem, detect_format};
-use crate::formats::{rar_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
+use crate::formats::{rar_fmt, seven_fmt, sevenz_fmt, tar_fmt, zip_fmt, zstd_fmt};
 use crate::model::{
     ArchiveFormat, ArchiveListing, CreateOptions, ExtractOptions, ExtractTarget, OperationSummary,
     PreviewContent, TestSummary,
@@ -23,6 +23,7 @@ pub fn list_archive(
             tar_fmt::list_tar(archive_path, format)
         }
         ArchiveFormat::Zst => zstd_fmt::list_zst(archive_path),
+        ArchiveFormat::Other => seven_fmt::list(archive_path, password),
     }
 }
 
@@ -115,6 +116,15 @@ pub fn extract_archive(
                 cancel,
             )
         }
+        ArchiveFormat::Other => seven_fmt::extract(
+            &opts.archive_path,
+            &dest_dir,
+            pw,
+            &opts.selected_entries,
+            opts.overwrite,
+            tracker,
+            cancel,
+        ),
         ArchiveFormat::Zst => zstd_fmt::extract_zst(
             &opts.archive_path,
             &dest_dir,
@@ -186,6 +196,9 @@ pub fn create_archive(
             tracker,
             cancel,
         ),
+        ArchiveFormat::Other => Err(RustyRarError::UnsupportedFormat(
+            "creating this format is not supported".to_owned(),
+        )),
         ArchiveFormat::Rar => Err(RustyRarError::UnsupportedFormat(
             "creating RAR archives is not supported".to_owned(),
         )),
@@ -210,6 +223,7 @@ pub fn test_archive(
             tar_fmt::test_tar(archive_path, format, tracker, cancel)
         }
         ArchiveFormat::Zst => zstd_fmt::test_zst(archive_path, tracker, cancel),
+        ArchiveFormat::Other => seven_fmt::test(archive_path, pw, tracker, cancel),
     };
     cancelled_or(result, cancel)
 }
@@ -230,6 +244,7 @@ pub fn preview_entry(
             tar_fmt::preview_tar_or_gz(archive_path, format, entry_path)
         }
         ArchiveFormat::Zst => zstd_fmt::preview_zst(archive_path, entry_path),
+        ArchiveFormat::Other => Ok(seven_fmt::preview()),
     }
 }
 

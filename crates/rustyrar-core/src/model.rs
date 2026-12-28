@@ -13,6 +13,8 @@ pub enum ArchiveFormat {
     TarZst,
     Gz,
     Zst,
+    /// Read-only formats that the 7-Zip engine handles.
+    Other,
 }
 
 impl ArchiveFormat {
@@ -27,6 +29,7 @@ impl ArchiveFormat {
             Self::TarZst => "TAR.ZST",
             Self::Gz => "GZ",
             Self::Zst => "ZST",
+            Self::Other => "7-Zip",
         }
     }
 
@@ -41,6 +44,7 @@ impl ArchiveFormat {
             Self::TarZst => "tar.zst",
             Self::Gz => "gz",
             Self::Zst => "zst",
+            Self::Other => "",
         }
     }
 

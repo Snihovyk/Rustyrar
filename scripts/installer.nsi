@@ -61,6 +61,10 @@ Section "!${APP_NAME} (Core Application)" SecCore
   SetOutPath "$INSTDIR"
   File "..\target\release\rustyrar-desktop.exe"
   File "..\target\release\rustyrar.exe"
+  ; 7-Zip engine (LGPL) from the build machine, for the formats RustyRAR cannot read.
+  File "C:\Program Files\7-Zip\7z.exe"
+  File "C:\Program Files\7-Zip\7z.dll"
+  File /oname=7-Zip-License.txt "C:\Program Files\7-Zip\License.txt"
   ; Explorer may still have the previous command DLL loaded.
   IfFileExists "$INSTDIR\rustyrar_shell.dll" 0 +3
     Delete "$INSTDIR\rustyrar_shell.dll.old"
@@ -159,6 +163,9 @@ Section "Uninstall"
 
   Delete "$INSTDIR\rustyrar-desktop.exe"
   Delete "$INSTDIR\rustyrar.exe"
+  Delete "$INSTDIR\7z.exe"
+  Delete "$INSTDIR\7z.dll"
+  Delete "$INSTDIR\7-Zip-License.txt"
   Delete /REBOOTOK "$INSTDIR\rustyrar_shell.dll"
   Delete /REBOOTOK "$INSTDIR\rustyrar_shell.dll.old"
   Delete "$INSTDIR\libwinpthread-1.dll"
