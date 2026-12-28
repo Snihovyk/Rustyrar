@@ -500,6 +500,9 @@ enum PasswordRetry {
         overwrite: bool,
     },
     Test(PathBuf),
+    /// Extract the selection for a drag, once the password is known.
+    #[cfg(windows)]
+    Drag(PathBuf),
     Preview {
         archive: PathBuf,
     },
@@ -1014,6 +1017,8 @@ impl RustyRarApp {
                 overwrite,
             } => self.start_extract(archive, target, entries, overwrite),
             PasswordRetry::Test(path) => self.start_test(path),
+            #[cfg(windows)]
+            PasswordRetry::Drag(path) => self.start_drag_out(path),
             PasswordRetry::Preview { archive: _ } => {
                 // Re-run the preview with the typed password.
                 self.preview_path = None;
@@ -1037,7 +1042,8 @@ impl RustyRarApp {
         let (PasswordRetry::Open(path)
         | PasswordRetry::Test(path)
         | PasswordRetry::Extract { archive: path, .. }
-        | PasswordRetry::Preview { archive: path }) = &prompt.retry;
+        | PasswordRetry::Preview { archive: path }
+        | PasswordRetry::Drag(path)) = &prompt.retry;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let ask = i18n::trf(lang, "Enter the password for {}", &[&name]);
         ui.add(egui::Label::new(RichText::new(ask).size(13.0)).truncate());
@@ -1335,6 +1341,26 @@ impl RustyRarApp {
         if entries.is_empty() {
             return;
         }
+        // Ask first: several selected files have no preview that would ask.
+        let locked = self.listing.as_ref().is_some_and(|l| {
+            l.entries.iter().any(|e| {
+                e.encrypted
+                    && entries.iter().any(|s| {
+                        let s = s.trim_end_matches('/');
+                        e.path == s || e.path.starts_with(&format!("{s}/"))
+                    })
+            })
+        });
+        if locked && self.archive_password.is_empty() {
+            self.password_prompt = Some(PasswordPrompt {
+                retry: PasswordRetry::Drag(archive_path),
+                wrong: false,
+                input: String::new(),
+                visible: false,
+                focused: false,
+            });
+            return;
+        }
         let key = (archive_path.clone(), entries.clone());
         // Already extracted for this selection: drag at once.
         if self.drag_key.as_ref() == Some(&key) {
@@ -1430,7 +1456,15 @@ impl RustyRarApp {
                 self.drag_out_ready = Some(files);
             }
             Ok(_) => {}
-            Err(e) => self.toast = Some(e),
+            Err(e) => {
+                // A missing or wrong password opens the password box again.
+                let retry = self.drag_key.take().map(|(archive, _)| PasswordRetry::Drag(archive));
+                if password_issue(&e).is_some() {
+                    self.handle_op_error(e, retry);
+                } else {
+                    self.toast = Some(e);
+                }
+            }
         }
         ctx.request_repaint();
     }
