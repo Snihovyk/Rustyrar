@@ -114,6 +114,7 @@ fn cleanup_own_open_dir() {
 /// Commands of the toolbar, the menus and the details panel.
 #[derive(Clone, Copy)]
 enum Action {
+    OpenEntry,
     Add,
     Open,
     ExtractHere,
@@ -503,6 +504,11 @@ enum PasswordRetry {
     /// Extract the selection for a drag, once the password is known.
     #[cfg(windows)]
     Drag(PathBuf),
+    /// Asked right after an encrypted archive opens.
+    Unlock(PathBuf),
+    /// Open one file from the archive with its program.
+    #[cfg(windows)]
+    OpenEntry(PathBuf, String),
     Preview {
         archive: PathBuf,
     },
@@ -673,6 +679,10 @@ struct RustyRarApp {
     /// Result of the background extraction for a drag.
     /// Result of adding dropped files to the open archive.
     add_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    /// File picked by a double click, and the one being unpacked to open.
+    open_request: Option<String>,
+    entry_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    entry_job: Option<(PathBuf, String)>,
     drag_rx: Option<std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
     /// Reads an archive in a background thread, so the window keeps drawing.
     open_rx: Option<std::sync::mpsc::Receiver<Result<ArchiveListing, String>>>,
@@ -782,6 +792,9 @@ impl RustyRarApp {
             drag_out_ready: None,
             drag_key: None,
             drag_rx: None,
+            open_request: None,
+            entry_rx: None,
+            entry_job: None,
             add_rx: None,
             open_rx: None,
             open_path: None,
@@ -954,6 +967,22 @@ impl RustyRarApp {
                 if let Some(path) = path.clone() {
                     self.apply_listing(path, listing);
                 }
+                if !then_extract && self.archive_password.is_empty() {
+                    let locked = self
+                        .listing
+                        .as_ref()
+                        .filter(|l| l.has_encrypted_entries)
+                        .map(|l| l.archive_path.clone());
+                    if let Some(archive) = locked {
+                        self.password_prompt = Some(PasswordPrompt {
+                            retry: PasswordRetry::Unlock(archive),
+                            wrong: false,
+                            input: String::new(),
+                            visible: false,
+                            focused: false,
+                        });
+                    }
+                }
                 if then_extract {
                     if let Some(path) = path {
                         self.start_extract(path, ExtractTarget::Here, Vec::new(), false);
@@ -1019,6 +1048,9 @@ impl RustyRarApp {
             PasswordRetry::Test(path) => self.start_test(path),
             #[cfg(windows)]
             PasswordRetry::Drag(path) => self.start_drag_out(path),
+            PasswordRetry::Unlock(path) => self.check_password(path),
+            #[cfg(windows)]
+            PasswordRetry::OpenEntry(path, entry) => self.start_open_entry(path, entry),
             PasswordRetry::Preview { archive: _ } => {
                 // Re-run the preview with the typed password.
                 self.preview_path = None;
@@ -1043,7 +1075,9 @@ impl RustyRarApp {
         | PasswordRetry::Test(path)
         | PasswordRetry::Extract { archive: path, .. }
         | PasswordRetry::Preview { archive: path }
-        | PasswordRetry::Drag(path)) = &prompt.retry;
+        | PasswordRetry::Drag(path)
+        | PasswordRetry::Unlock(path)
+        | PasswordRetry::OpenEntry(path, _)) = &prompt.retry;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let ask = i18n::trf(lang, "Enter the password for {}", &[&name]);
         ui.add(egui::Label::new(RichText::new(ask).size(13.0)).truncate());
@@ -1579,6 +1613,160 @@ impl RustyRarApp {
         match res {
             Ok(path) => self.open_archive(path),
             Err(e) => self.toast = Some(e),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Tries the typed password on the smallest locked file, so a typo shows at once.
+    fn check_password(&mut self, archive: PathBuf) {
+        let Some(entry) = self.listing.as_ref().and_then(|l| {
+            l.entries
+                .iter()
+                .filter(|e| e.encrypted && !e.is_dir)
+                .min_by_key(|e| e.size)
+                .map(|e| e.path.clone())
+        }) else {
+            return;
+        };
+        if let Err(e) = rustyrar_core::preview_entry(&archive, &entry, Some(&self.archive_password)) {
+            let e = e.to_string();
+            if password_issue(&e).is_some() {
+                self.archive_password.clear();
+                self.handle_op_error(e, Some(PasswordRetry::Unlock(archive)));
+            }
+        }
+    }
+
+    /// Unpacks a file to a new temp folder and opens it with its program.
+    #[cfg(windows)]
+    fn start_open_entry(&mut self, archive_path: PathBuf, entry: String) {
+        let Some(l) = &self.listing else {
+            return;
+        };
+        let locked = l.entries.iter().any(|e| e.path == entry && e.encrypted);
+        if locked && self.archive_password.is_empty() {
+            self.password_prompt = Some(PasswordPrompt {
+                retry: PasswordRetry::OpenEntry(archive_path, entry),
+                wrong: false,
+                input: String::new(),
+                visible: false,
+                focused: false,
+            });
+            return;
+        }
+        let relative = PathBuf::from(entry.replace('/', "\\"));
+        if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+            return;
+        }
+        let runs = relative.extension().is_some_and(|x| {
+            let x = x.to_string_lossy().to_lowercase();
+            [
+                "exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "lnk",
+                "reg", "jar", "pif", "cpl", "msc",
+            ]
+            .contains(&x.as_str())
+        });
+        if runs {
+            let ask = i18n::trf(
+                self.language,
+                "{} is a program. Run it only if you trust this archive. Run?",
+                &[&entry],
+            );
+            if !drag_out::confirm(&ask) {
+                return;
+            }
+        }
+        if let Some(ratio) = self.zip_bomb_ratio(&archive_path) {
+            self.toast = Some(format!("Possible zip bomb ({}:1). Not opened.", ratio));
+            return;
+        }
+        // A program often needs the files next to it, so its whole folder comes out.
+        let selected = match (runs, entry.rsplit_once('/')) {
+            (false, _) => vec![entry.clone()],
+            (true, Some((folder, _))) => vec![folder.to_owned()],
+            (true, None) => Vec::new(),
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default();
+        let temp_dir = std::env::temp_dir().join("RustyRAR").join("open").join(stamp.to_string());
+        let password = if self.archive_password.is_empty() { None } else { Some(self.archive_password.clone()) };
+        self.entry_job = Some((archive_path.clone(), entry));
+        self.toast = None;
+        self.cancel = CancelToken::new();
+        let cancel = self.cancel.clone();
+        let shared = self.shared.clone();
+        {
+            let mut s = shared.lock().unwrap();
+            s.busy = true;
+            s.done = false;
+            s.had_error = false;
+            s.progress_pct = 0.0;
+            s.files_done = 0;
+            s.files_total = 0;
+            s.bytes_done = 0;
+            s.bytes_total = 0;
+            s.speed_mb_s = 0.0;
+            s.eta_ms = None;
+            s.elapsed_ms = 0;
+            s.current_file.clear();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.entry_rx = Some(rx);
+        thread::spawn(move || {
+            // The "from the internet" mark of the archive goes to the opened file too.
+            let mut mark = archive_path.clone().into_os_string();
+            mark.push(":Zone.Identifier");
+            let mark = std::fs::read(mark).ok();
+            let opts = ExtractOptions {
+                archive_path,
+                target: ExtractTarget::Custom(temp_dir.clone()),
+                password,
+                selected_entries: selected,
+                overwrite: true,
+            };
+            let tracker = Self::make_tracker("extract", shared.clone());
+            let res = extract_archive(&opts, 0, &tracker, &cancel)
+                .map(|_| temp_dir.join(relative))
+                .map_err(|e| e.to_string());
+            if let (Ok(file), Some(mark)) = (&res, mark) {
+                let mut target = file.clone().into_os_string();
+                target.push(":Zone.Identifier");
+                let _ = std::fs::write(target, mark);
+            }
+            shared.lock().unwrap().busy = false;
+            let _ = tx.send(res);
+        });
+    }
+
+    #[cfg(windows)]
+    fn poll_entry(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.entry_rx else {
+            return;
+        };
+        let Ok(res) = rx.try_recv() else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            return;
+        };
+        self.entry_rx = None;
+        let job = self.entry_job.take();
+        match res {
+            Ok(file) => {
+                if !drag_out::shell_open(&file) {
+                    let msg = i18n::tr(self.language, "Windows could not open this file.");
+                    self.toast = Some(msg.to_owned());
+                }
+            }
+            Err(e) => {
+                if password_issue(&e).is_some() {
+                    self.archive_password.clear();
+                    let retry = job.map(|(a, n)| PasswordRetry::OpenEntry(a, n));
+                    self.handle_op_error(e, retry);
+                } else {
+                    self.toast = Some(e);
+                }
+            }
         }
         ctx.request_repaint();
     }
@@ -2443,6 +2631,12 @@ impl RustyRarApp {
             }
             #[cfg(windows)]
             (Action::DragOut, Some(a)) => self.start_drag_out(a),
+            #[cfg(windows)]
+            (Action::OpenEntry, Some(a)) => {
+                if let Some(entry) = self.open_request.take() {
+                    self.start_open_entry(a, entry);
+                }
+            }
             _ => {}
         }
     }
@@ -2754,6 +2948,9 @@ impl RustyRarApp {
                     }
                     if row.is_dir && resp.double_clicked() {
                         navigate_to = Some(row.full_path.clone());
+                    } else if ready && resp.double_clicked() {
+                        self.open_request = Some(row.full_path.clone());
+                        action = Some(Action::OpenEntry);
                     }
                     resp.context_menu(|ui| {
                         for (label, act) in
@@ -2989,6 +3186,8 @@ impl RustyRarApp {
         }
         #[cfg(windows)]
         self.poll_drag(ctx);
+        #[cfg(windows)]
+        self.poll_entry(ctx);
         self.poll_add(ctx);
         self.draw_progress_overlay(ctx, &p);
     }
