@@ -219,6 +219,9 @@ pub fn trf(lang: Language, key: &str, args: &[&str]) -> String {
 }
 
 static UK: &[(&str, &str)] = &[
+    ("Cannot add files to an encrypted or split archive.", "Не можна додати файли в зашифрований або розділений архів."),
+    ("The archive already has an item with this name.", "В архіві вже є елемент з такою назвою."),
+    ("Could not unpack every file, so the archive was not changed.", "Не вдалося розпакувати всі файли, тому архів не змінено."),
     ("Preparing drag...", "Підготовка до перетягування..."),
     ("The files are ready. Drag them again.", "Файли готові. Перетягніть їх ще раз."),
     ("File", "Файл"),

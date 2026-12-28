@@ -668,6 +668,8 @@ struct RustyRarApp {
     /// Archive and entries that `drag_out_ready` was extracted from.
     drag_key: Option<(PathBuf, Vec<String>)>,
     /// Result of the background extraction for a drag.
+    /// Result of adding dropped files to the open archive.
+    add_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     drag_rx: Option<std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
     /// Reads an archive in a background thread, so the window keeps drawing.
     open_rx: Option<std::sync::mpsc::Receiver<Result<ArchiveListing, String>>>,
@@ -777,6 +779,7 @@ impl RustyRarApp {
             drag_out_ready: None,
             drag_key: None,
             drag_rx: None,
+            add_rx: None,
             open_rx: None,
             open_path: None,
             open_then_extract: false,
@@ -1427,6 +1430,120 @@ impl RustyRarApp {
                 self.drag_out_ready = Some(files);
             }
             Ok(_) => {}
+            Err(e) => self.toast = Some(e),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Adds files to the open ZIP or 7Z: unpack it to a temp folder, then pack it
+    /// again together with the new files. The old file stays until the new one is complete.
+    fn start_add_dropped(&mut self, dropped: Vec<PathBuf>) {
+        let Some(l) = &self.listing else {
+            return;
+        };
+        let refuse = |key: &'static str| i18n::tr(self.language, key).to_owned();
+        if l.has_encrypted_entries || l.volume_count > 1 {
+            self.toast = Some(refuse("Cannot add files to an encrypted or split archive."));
+            return;
+        }
+        let top: std::collections::HashSet<String> = l
+            .entries
+            .iter()
+            .filter_map(|e| e.path.split('/').find(|s| !s.is_empty()))
+            .map(str::to_lowercase)
+            .collect();
+        let clash = dropped.iter().any(|p| {
+            p.file_name()
+                .is_some_and(|n| top.contains(&n.to_string_lossy().to_lowercase()))
+        });
+        if clash || dropped.contains(&l.archive_path) {
+            self.toast = Some(refuse("The archive already has an item with this name."));
+            return;
+        }
+        let archive_path = l.archive_path.clone();
+        let format = l.format;
+        let file_count = l.entries.iter().filter(|e| !e.is_dir).count();
+        let temp_dir = std::env::temp_dir()
+            .join("RustyRAR")
+            .join("add")
+            .join(std::process::id().to_string());
+        let failed = refuse("Could not unpack every file, so the archive was not changed.");
+        self.toast = None;
+        self.cancel = CancelToken::new();
+        let cancel = self.cancel.clone();
+        let shared = self.shared.clone();
+        {
+            let mut s = shared.lock().unwrap();
+            s.busy = true;
+            s.done = false;
+            s.had_error = false;
+            s.progress_pct = 0.0;
+            s.files_done = 0;
+            s.files_total = 0;
+            s.bytes_done = 0;
+            s.bytes_total = 0;
+            s.speed_mb_s = 0.0;
+            s.eta_ms = None;
+            s.elapsed_ms = 0;
+            s.current_file.clear();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.add_rx = Some(rx);
+        thread::spawn(move || {
+            let run = || -> Result<(), String> {
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
+                let mut inputs = dropped;
+                if file_count > 0 || !top.is_empty() {
+                    let opts = ExtractOptions {
+                        archive_path: archive_path.clone(),
+                        target: ExtractTarget::Custom(temp_dir.clone()),
+                        password: None,
+                        selected_entries: Vec::new(),
+                        overwrite: true,
+                    };
+                    let tracker = Self::make_tracker("extract", shared.clone());
+                    let sum = extract_archive(&opts, 0, &tracker, &cancel).map_err(|e| e.to_string())?;
+                    // A skipped file would be lost for good, so stop here.
+                    if (sum.files_processed as usize) < file_count {
+                        return Err(failed);
+                    }
+                    for item in std::fs::read_dir(&temp_dir).map_err(|e| e.to_string())? {
+                        inputs.push(item.map_err(|e| e.to_string())?.path());
+                    }
+                }
+                let opts = CreateOptions {
+                    inputs,
+                    output_path: archive_path.clone(),
+                    format,
+                    level: CompressionLevel::Normal,
+                    password: None,
+                    threads: 0,
+                    volume_size: None,
+                };
+                let tracker = Self::make_tracker("create", shared.clone());
+                create_archive(&opts, &tracker, &cancel).map_err(|e| e.to_string())?;
+                Ok(())
+            };
+            let res = run().map(|()| archive_path.clone());
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            shared.lock().unwrap().busy = false;
+            let _ = tx.send(res);
+        });
+    }
+
+    /// Reopens the archive after files were added to it.
+    fn poll_add(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.add_rx else {
+            return;
+        };
+        let Ok(res) = rx.try_recv() else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            return;
+        };
+        self.add_rx = None;
+        match res {
+            Ok(path) => self.open_archive(path),
             Err(e) => self.toast = Some(e),
         }
         ctx.request_repaint();
@@ -2754,9 +2871,22 @@ impl RustyRarApp {
                 .collect()
         });
         if let Some(first) = dropped.first() {
-            // Read the dropped archive in a background thread, then extract it into its
-            // own folder. The window keeps drawing and the progress box shows the work.
-            self.open_archive_with(first.clone(), true);
+            // Files that our own drag put in the temp folder are ignored.
+            let own_drag = first.starts_with(drag_temp_dir());
+            // An open ZIP or 7Z takes the dropped files in. A dropped archive still
+            // opens, unless the open archive is empty.
+            let add_to = self.listing.as_ref().filter(|l| {
+                matches!(l.format, ArchiveFormat::Zip | ArchiveFormat::SevenZ)
+                    && (l.entries.is_empty() || list_archive(first, None).is_err())
+            });
+            if own_drag || busy {
+            } else if add_to.is_some() {
+                self.start_add_dropped(dropped.clone());
+            } else {
+                // Read the dropped archive in a background thread, then extract it into
+                // its own folder. The window keeps drawing and the progress box shows the work.
+                self.open_archive_with(first.clone(), true);
+            }
         }
 
         // Taken out while drawing, so it is not cloned on every frame.
@@ -2825,6 +2955,7 @@ impl RustyRarApp {
         }
         #[cfg(windows)]
         self.poll_drag(ctx);
+        self.poll_add(ctx);
         self.draw_progress_overlay(ctx, &p);
     }
 
