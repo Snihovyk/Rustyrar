@@ -219,6 +219,8 @@ pub fn trf(lang: Language, key: &str, args: &[&str]) -> String {
 }
 
 static UK: &[(&str, &str)] = &[
+    ("Preparing drag...", "Підготовка до перетягування..."),
+    ("The files are ready. Drag them again.", "Файли готові. Перетягніть їх ще раз."),
     ("File", "Файл"),
     ("Options", "Параметри"),
     ("Exit", "Вийти"),

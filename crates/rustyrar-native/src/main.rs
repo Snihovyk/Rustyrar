@@ -665,6 +665,10 @@ struct RustyRarApp {
     drag_out_active: bool,
     /// Files already extracted for a drag that has not started yet.
     drag_out_ready: Option<Vec<PathBuf>>,
+    /// Archive and entries that `drag_out_ready` was extracted from.
+    drag_key: Option<(PathBuf, Vec<String>)>,
+    /// Result of the background extraction for a drag.
+    drag_rx: Option<std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
     /// Reads an archive in a background thread, so the window keeps drawing.
     open_rx: Option<std::sync::mpsc::Receiver<Result<ArchiveListing, String>>>,
     open_path: Option<PathBuf>,
@@ -771,6 +775,8 @@ impl RustyRarApp {
             quick_close_at: None,
             drag_out_active: false,
             drag_out_ready: None,
+            drag_key: None,
+            drag_rx: None,
             open_rx: None,
             open_path: None,
             open_then_extract: false,
@@ -1317,13 +1323,26 @@ impl RustyRarApp {
     }
 
     #[cfg(windows)]
-    /// Extracts the selection to a temp folder and hands it to a Windows drag.
-    /// It runs on the UI thread, because the mouse button is still held down.
+    /// Extracts the selection to a temp folder in the background, so the
+    /// progress box keeps drawing, then hands the files to a Windows drag.
     #[cfg(windows)]
     fn start_drag_out(&mut self, archive_path: PathBuf) {
-        let entries = self.selection_for_extract();
+        let mut entries = self.selection_for_extract();
+        entries.sort();
         if entries.is_empty() {
             return;
+        }
+        let key = (archive_path.clone(), entries.clone());
+        // Already extracted for this selection: drag at once.
+        if self.drag_key.as_ref() == Some(&key) {
+            if let Some(files) = &self.drag_out_ready {
+                if files.iter().all(|f| f.exists()) {
+                    if let Err(e) = drag_out::do_drag(files) {
+                        self.toast = Some(e);
+                    }
+                    return;
+                }
+            }
         }
         if let Some(ratio) = self.zip_bomb_ratio(&archive_path) {
             self.toast = Some(format!("Possible zip bomb ({}:1). Drag aborted.", ratio));
@@ -1333,33 +1352,84 @@ impl RustyRarApp {
         let _ = std::fs::remove_dir_all(&temp_dir);
         let _ = std::fs::create_dir_all(&temp_dir);
         let password = if self.archive_password.is_empty() { None } else { Some(self.archive_password.clone()) };
-        let opts = ExtractOptions {
-            archive_path,
-            target: ExtractTarget::Custom(temp_dir.clone()),
-            password,
-            selected_entries: entries.clone(),
-            overwrite: true,
-        };
-        let tracker = Self::make_tracker("extract", self.shared.clone());
+        self.drag_out_ready = None;
+        self.drag_key = Some(key);
+        self.toast = None;
         self.cancel = CancelToken::new();
-        if let Err(e) = extract_archive(&opts, 0, &tracker, &self.cancel) {
-            self.toast = Some(e.to_string());
+        let cancel = self.cancel.clone();
+        let shared = self.shared.clone();
+        {
+            let mut s = shared.lock().unwrap();
+            s.busy = true;
+            s.done = false;
+            s.had_error = false;
+            s.progress_pct = 0.0;
+            s.files_done = 0;
+            s.files_total = 0;
+            s.bytes_done = 0;
+            s.bytes_total = 0;
+            s.speed_mb_s = 0.0;
+            s.eta_ms = None;
+            s.elapsed_ms = 0;
+            s.current_file.clear();
+            s.status = i18n::tr(self.language, "Preparing drag...").to_owned();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.drag_rx = Some(rx);
+        thread::spawn(move || {
+            let tracker = Self::make_tracker("extract", shared.clone());
+            let opts = ExtractOptions {
+                archive_path,
+                target: ExtractTarget::Custom(temp_dir.clone()),
+                password,
+                selected_entries: entries.clone(),
+                overwrite: true,
+            };
+            let res = extract_archive(&opts, 0, &tracker, &cancel)
+                .map(|_| {
+                    // Only plain relative names, so a drag never leaves the temp folder.
+                    entries
+                        .iter()
+                        .map(|e| PathBuf::from(e.trim_end_matches('/').replace('/', "\\")))
+                        .filter(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+                        .map(|p| temp_dir.join(p))
+                        .filter(|p| p.exists())
+                        .collect::<Vec<PathBuf>>()
+                })
+                .map_err(|e| e.to_string());
+            shared.lock().unwrap().busy = false;
+            let _ = tx.send(res);
+        });
+    }
+
+    /// Takes the result of the background extraction. Starts the drag if the
+    /// mouse button is still held, else asks to drag the file once more.
+    #[cfg(windows)]
+    fn poll_drag(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.drag_rx else {
             return;
-        }
-        // Only plain relative names, so a drag never points outside the temp folder.
-        let files: Vec<PathBuf> = entries
-            .iter()
-            .map(|e| PathBuf::from(e.trim_end_matches('/').replace('/', "\\")))
-            .filter(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
-            .map(|p| temp_dir.join(p))
-            .filter(|p| p.exists())
-            .collect();
-        if files.is_empty() {
+        };
+        let Ok(res) = rx.try_recv() else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
             return;
+        };
+        self.drag_rx = None;
+        match res {
+            Ok(files) if !files.is_empty() => {
+                if drag_out::button_down() {
+                    if let Err(e) = drag_out::do_drag(&files) {
+                        self.toast = Some(e);
+                    }
+                } else {
+                    let msg = i18n::tr(self.language, "The files are ready. Drag them again.");
+                    self.toast = Some(msg.to_owned());
+                }
+                self.drag_out_ready = Some(files);
+            }
+            Ok(_) => {}
+            Err(e) => self.toast = Some(e),
         }
-        if let Err(e) = drag_out::do_drag(&files) {
-            self.toast = Some(e);
-        }
+        ctx.request_repaint();
     }
 
     fn settings_file() -> Option<PathBuf> {
@@ -2753,6 +2823,8 @@ impl RustyRarApp {
         if self.overwrite_prompt.is_some() {
             self.overwrite_dialog(ctx, &p);
         }
+        #[cfg(windows)]
+        self.poll_drag(ctx);
         self.draw_progress_overlay(ctx, &p);
     }
 

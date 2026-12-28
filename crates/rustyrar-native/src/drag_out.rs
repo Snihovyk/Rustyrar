@@ -119,6 +119,21 @@ const CF_HDROP: u16 = 15;
 const TYMED_HGLOBAL: u32 = 1;
 const DROPEFFECT_COPY: u32 = 1;
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+    fn GetSystemMetrics(index: i32) -> i32;
+}
+
+/// True while the primary mouse button is held, also outside the window.
+pub fn button_down() -> bool {
+    // SM_SWAPBUTTON swaps the physical buttons for left-handed users.
+    unsafe {
+        let key = if GetSystemMetrics(23) != 0 { 0x02 } else { 0x01 };
+        GetAsyncKeyState(key) < 0
+    }
+}
+
 pub fn do_drag(files: &[PathBuf]) -> Result<(), String> {
     unsafe {
         let mut data: Vec<u8> = Vec::new();
