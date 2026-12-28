@@ -176,11 +176,7 @@ pub fn do_drag(files: &[PathBuf]) -> Result<(), String> {
 
         OleInitialize(std::ptr::null_mut());
         let mut effect: u32 = 0;
-        let window = GetActiveWindow();
-        let mut image = ImageTarget { vtbl: &IMAGE_VTABLE, window, helper: std::ptr::null_mut() };
-        let previous = show_image_inside(window, &mut image);
-        let hr = SHDoDragDrop(window, pdo, src, DROPEFFECT_COPY, &mut effect);
-        restore_target(window, previous, &image);
+        let hr = SHDoDragDrop(GetActiveWindow(), pdo, src, DROPEFFECT_COPY, &mut effect);
         OleUninitialize();
 
         let release = (*(*vtbl)).release;
@@ -221,14 +217,22 @@ pub fn confirm(text: &str) -> bool {
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x4 | 0x30 | 0x100) == 6 }
 }
 
-/// Opens a file as a double click in Explorer does.
+/// Opens a file as a double click in Explorer does. It runs on its own thread,
+/// so a shell dialog never re-enters the window's message handler.
 pub fn shell_open(file: &std::path::Path) -> bool {
-    let path = wide(file.as_os_str());
-    let dir = file.parent().map(|d| wide(d.as_os_str()));
-    let dir_ptr = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
-    let null = std::ptr::null();
-    // SW_SHOWNORMAL is 1; a result above 32 means success.
-    unsafe { ShellExecuteW(std::ptr::null_mut(), null, path.as_ptr(), null, dir_ptr, 1) > 32 }
+    let file = file.to_path_buf();
+    std::thread::spawn(move || {
+        let path = wide(file.as_os_str());
+        let dir = file.parent().map(|d| wide(d.as_os_str()));
+        let dir_ptr = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
+        let null = std::ptr::null();
+        // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE. SW_SHOWNORMAL is 1.
+        unsafe {
+            CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4);
+            ShellExecuteW(std::ptr::null_mut(), null, path.as_ptr(), null, dir_ptr, 1);
+        }
+    });
+    true
 }
 
 #[link(name = "shell32")]
@@ -286,149 +290,7 @@ unsafe fn shell_data_object(files: &[PathBuf]) -> *mut core::ffi::c_void {
     pdo
 }
 
-// Windows draws the drag picture over a window only if that window's drop target
-// calls the shell helper, and the window library's target does not. So a small
-// target that only draws the picture stands in while our own drag runs.
-
-type Obj = *mut core::ffi::c_void;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-
-#[repr(C)]
-struct ImageTarget {
-    vtbl: *const ImageTargetVtbl,
-    window: Obj,
-    helper: *mut *const HelperVtbl,
-}
-
-#[repr(C)]
-struct ImageTargetVtbl {
-    query: unsafe extern "system" fn(Obj, *const [u8; 16], *mut Obj) -> HRESULT,
-    add_ref: unsafe extern "system" fn(Obj) -> u32,
-    release: unsafe extern "system" fn(Obj) -> u32,
-    drag_enter: unsafe extern "system" fn(*mut ImageTarget, Obj, u32, Point, *mut u32) -> HRESULT,
-    drag_over: unsafe extern "system" fn(*mut ImageTarget, u32, Point, *mut u32) -> HRESULT,
-    drag_leave: unsafe extern "system" fn(*mut ImageTarget) -> HRESULT,
-    drop: unsafe extern "system" fn(*mut ImageTarget, Obj, u32, Point, *mut u32) -> HRESULT,
-}
-
-#[repr(C)]
-struct HelperVtbl {
-    query: usize,
-    add_ref: usize,
-    release: unsafe extern "system" fn(Obj) -> u32,
-    drag_enter: unsafe extern "system" fn(Obj, Obj, Obj, *const Point, u32) -> HRESULT,
-    drag_leave: unsafe extern "system" fn(Obj) -> HRESULT,
-    drag_over: unsafe extern "system" fn(Obj, *const Point, u32) -> HRESULT,
-}
-
-static IMAGE_VTABLE: ImageTargetVtbl = ImageTargetVtbl {
-    query: image_query,
-    add_ref: image_ref,
-    release: image_ref,
-    drag_enter: image_enter,
-    drag_over: image_over,
-    drag_leave: image_leave,
-    drop: image_drop,
-};
-
-unsafe extern "system" fn image_query(_: Obj, _: *const [u8; 16], out: *mut Obj) -> HRESULT {
-    unsafe { *out = std::ptr::null_mut() };
-    -2147467262
-}
-
-// The object lives on the stack of `do_drag`, so there is nothing to count.
-unsafe extern "system" fn image_ref(_: Obj) -> u32 {
-    1
-}
-
-unsafe extern "system" fn image_enter(t: *mut ImageTarget, data: Obj, _: u32, at: Point, effect: *mut u32) -> HRESULT {
-    unsafe {
-        *effect = 0;
-        let h = (*t).helper;
-        ((**h).drag_enter)(h.cast(), (*t).window, data, &at, 0);
-    }
-    0
-}
-
-unsafe extern "system" fn image_over(t: *mut ImageTarget, _: u32, at: Point, effect: *mut u32) -> HRESULT {
-    unsafe {
-        *effect = 0;
-        let h = (*t).helper;
-        ((**h).drag_over)(h.cast(), &at, 0);
-    }
-    0
-}
-
-unsafe extern "system" fn image_leave(t: *mut ImageTarget) -> HRESULT {
-    unsafe {
-        let h = (*t).helper;
-        ((**h).drag_leave)(h.cast());
-    }
-    0
-}
-
-unsafe extern "system" fn image_drop(t: *mut ImageTarget, _: Obj, _: u32, _: Point, effect: *mut u32) -> HRESULT {
-    unsafe {
-        *effect = 0;
-        image_leave(t)
-    }
-}
-
 #[link(name = "ole32")]
 unsafe extern "system" {
-    fn CoCreateInstance(clsid: *const [u8; 16], outer: Obj, context: u32, iid: *const [u8; 16], out: *mut Obj) -> HRESULT;
-    fn RegisterDragDrop(window: Obj, target: Obj) -> HRESULT;
-    fn RevokeDragDrop(window: Obj) -> HRESULT;
-}
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetPropW(window: Obj, name: *const u16) -> Obj;
-}
-
-/// Puts the picture target on the window and returns the one it replaced.
-/// Returns null, and changes nothing, if any step is not possible.
-unsafe fn show_image_inside(window: Obj, target: &mut ImageTarget) -> *mut *const HelperVtbl {
-    // CLSID_DragDropHelper and IID_IDropTargetHelper differ in the first byte only.
-    let mut class: [u8; 16] = [0x8A, 0x27, 0x57, 0x46, 0x1B, 0x41, 0xD2, 0x11, 0x83, 0x9A, 0, 0xC0, 0x4F, 0xD9, 0x18, 0xD0];
-    let clsid = class;
-    class[0] = 0x8B;
-    unsafe {
-        // OLE keeps the registered target in this window property.
-        let previous = GetPropW(window, wide(std::ffi::OsStr::new("OleDropTargetInterface")).as_ptr());
-        if previous.is_null() {
-            return std::ptr::null_mut();
-        }
-        let mut helper: Obj = std::ptr::null_mut();
-        if CoCreateInstance(&clsid, std::ptr::null_mut(), 1, &class, &mut helper) < 0 {
-            return std::ptr::null_mut();
-        }
-        target.helper = helper.cast();
-        // `IUnknown` methods come first in every table, so this reaches AddRef.
-        let previous = previous.cast::<*const ImageTargetVtbl>();
-        ((**previous).add_ref)(previous.cast());
-        RevokeDragDrop(window);
-        RegisterDragDrop(window, (target as *mut ImageTarget).cast());
-        previous.cast()
-    }
-}
-
-/// Gives the window its own drop target back.
-unsafe fn restore_target(window: Obj, previous: *mut *const HelperVtbl, image: &ImageTarget) {
-    unsafe {
-        if !previous.is_null() {
-            RevokeDragDrop(window);
-            RegisterDragDrop(window, previous.cast());
-            ((**previous).release)(previous.cast());
-        }
-        if !image.helper.is_null() {
-            ((**image.helper).release)(image.helper.cast());
-        }
-    }
+    fn CoInitializeEx(reserved: *mut core::ffi::c_void, model: u32) -> i32;
 }
