@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -98,6 +98,7 @@ pub struct ProgressTracker {
     /// Start of the speed window: the time and the bytes done at that time.
     speed_window: std::sync::Mutex<(Instant, u64)>,
     paused: AtomicBool,
+    unmarked_files: AtomicU64,
     current_file: std::sync::Mutex<String>,
     callback: Arc<dyn Fn(ProgressEvent) + Send + Sync>,
 }
@@ -119,6 +120,7 @@ impl ProgressTracker {
             last_emit_ms: AtomicU64::new(0),
             speed_window: std::sync::Mutex::new((Instant::now(), 0)),
             paused: AtomicBool::new(false),
+            unmarked_files: AtomicU64::new(0),
             current_file: std::sync::Mutex::new(String::new()),
             callback: Arc::new(callback),
         }
@@ -127,6 +129,16 @@ impl ProgressTracker {
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
         self.maybe_emit(true);
+    }
+
+    /// Extracted files that could not get the Mark of the Web of the archive. It is also set when the
+    /// extraction fails or is cancelled, because files that were already extracted can remain.
+    pub fn unmarked_files(&self) -> u64 {
+        self.unmarked_files.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_unmarked_files(&self, count: u64) {
+        self.unmarked_files.store(count, Ordering::Relaxed);
     }
 
     pub fn noop(operation: impl Into<String>) -> Self {
@@ -266,6 +278,33 @@ impl<R: Read> Read for TrackedReader<'_, R> {
             self.tracker.inc_bytes(n as u64);
         }
         Ok(n)
+    }
+}
+
+/// Reader wrapper that only aborts on cancellation, for data that is not counted as progress.
+pub struct CancelReader<'a, R> {
+    inner: R,
+    cancel: &'a CancelToken,
+}
+
+impl<'a, R> CancelReader<'a, R> {
+    pub fn new(inner: R, cancel: &'a CancelToken) -> Self {
+        Self { inner, cancel }
+    }
+}
+
+impl<R: Read> Read for CancelReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.cancel
+            .wait_if_paused()
+            .map_err(|_| cancelled_io_error())?;
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for CancelReader<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
     }
 }
 

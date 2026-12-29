@@ -17,6 +17,7 @@ use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter};
 use crate::security::{normalize_archive_entry_path, sanitize_extract_path};
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
+use crate::zone_mark::ZoneMark;
 use crate::RustyRarError;
 
 pub fn list_7z(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
@@ -121,6 +122,7 @@ pub fn create_7z(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,
+        unmarked_files: 0,
     })
 }
 
@@ -130,6 +132,7 @@ pub fn extract_7z(
     password: Option<&str>,
     selected: &[String],
     overwrite: bool,
+    mark: &ZoneMark,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
@@ -195,7 +198,7 @@ pub fn extract_7z(
             }
 
             let mut writer =
-                TrackedWriter::new(BufWriter::new(File::create(&target)?), tracker, cancel);
+                TrackedWriter::new(BufWriter::new(mark.create_file(&target)?), tracker, cancel);
             io::copy(r, &mut writer)?;
             writer.flush()?;
             tracker.inc_files(1);
@@ -226,6 +229,7 @@ pub fn extract_7z(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count: vol_set.volume_count(),
+        unmarked_files: 0,
     })
 }
 

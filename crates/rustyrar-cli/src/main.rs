@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use rustyrar_core::{
-    ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
-    ProgressTracker, create_archive, detect_by_extension, extract_archive, list_archive,
-    parse_volume_size, preview_entry, test_archive, zip_bomb_ratio,
+    ArchiveFormat, ArchiveListing, CancelToken, CompressionLevel, CreateOptions, ExtractOptions,
+    ExtractTarget, NameEncoding, ProgressTracker, create_archive, detect_by_extension,
+    extract_archive, has_hidden_direction, list_archive_with, parse_volume_size,
+    preview_entry_with, save_with_utf8_names, test_archive, visible_name, zip_bomb_ratio,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -68,6 +69,40 @@ impl From<CliLevel> for CompressionLevel {
     }
 }
 
+/// Encoding of ZIP entry names that are not marked as UTF-8
+#[derive(Copy, Clone, Default, ValueEnum)]
+enum CliEncoding {
+    #[default]
+    Auto,
+    #[value(name = "utf-8", alias = "utf8")]
+    Utf8,
+    Big5,
+    /// Big5 with the Unicode-At-On characters (Unicode 補完計畫)
+    Big5Uao,
+    Gbk,
+    #[value(alias = "sjis")]
+    ShiftJis,
+    EucKr,
+    Cp866,
+    Cp437,
+}
+
+impl From<CliEncoding> for NameEncoding {
+    fn from(value: CliEncoding) -> Self {
+        match value {
+            CliEncoding::Auto => NameEncoding::Auto,
+            CliEncoding::Utf8 => NameEncoding::Utf8,
+            CliEncoding::Big5 => NameEncoding::Big5,
+            CliEncoding::Big5Uao => NameEncoding::Big5Uao,
+            CliEncoding::Gbk => NameEncoding::Gbk,
+            CliEncoding::ShiftJis => NameEncoding::ShiftJis,
+            CliEncoding::EucKr => NameEncoding::EucKr,
+            CliEncoding::Cp866 => NameEncoding::Cp866,
+            CliEncoding::Cp437 => NameEncoding::Cp437,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// List archive entries without extracting
@@ -77,6 +112,9 @@ enum Commands {
         password: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Encoding of ZIP names that are not marked as UTF-8
+        #[arg(long, value_enum, default_value_t)]
+        encoding: CliEncoding,
     },
     /// Create a new archive (.zip, .7z, .tar, .tar.gz, .tar.zst, .gz, .zst)
     Create {
@@ -119,6 +157,17 @@ enum Commands {
         /// Allow extracting archives with extreme compression ratios
         #[arg(long)]
         allow_large: bool,
+        /// Encoding of ZIP names that are not marked as UTF-8
+        #[arg(long, value_enum, default_value_t)]
+        encoding: CliEncoding,
+    },
+    /// Save a copy of a ZIP archive with every name stored as UTF-8, without recompressing
+    Utf8Names {
+        archive: PathBuf,
+        /// The copy to write; it must not exist yet
+        output: PathBuf,
+        #[arg(long, value_enum, default_value_t)]
+        encoding: CliEncoding,
     },
     /// Verify archive integrity and checksums
     Test {
@@ -134,6 +183,9 @@ enum Commands {
         password: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Encoding of ZIP names that are not marked as UTF-8
+        #[arg(long, value_enum, default_value_t)]
+        encoding: CliEncoding,
     },
 }
 
@@ -156,8 +208,10 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             archive,
             password,
             json,
+            encoding,
         } => {
-            let listing = list_archive(&archive, password.as_deref())?;
+            let listing = list_archive_with(&archive, password.as_deref(), encoding.into())?;
+            warn_hidden_direction(&listing);
             if json {
                 println!("{}", serde_json::to_string_pretty(&listing)?);
             } else {
@@ -185,7 +239,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                         .map(|r| format!("{r:.1}%"))
                         .unwrap_or_else(|| "-".to_owned());
                     let enc = if e.encrypted { "AES" } else { "-" };
-                    println!("{size:<12} {packed:<12} {ratio:<8} {enc:<5} {}", e.path);
+                    println!("{size:<12} {packed:<12} {ratio:<8} {enc:<5} {}", visible_name(&e.path));
                 }
             }
         }
@@ -244,6 +298,7 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             overwrite,
             threads,
             allow_large,
+            encoding,
         } => {
             let target = if let Some(dir) = output {
                 ExtractTarget::Custom(dir)
@@ -255,7 +310,8 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 ExtractTarget::ToFolder
             };
             if !allow_large {
-                if let Ok(listing) = list_archive(&archive, password.as_deref()) {
+                if let Ok(listing) = list_archive_with(&archive, password.as_deref(), encoding.into()) {
+                    warn_hidden_direction(&listing);
                     if let Some(ratio) = zip_bomb_ratio(&listing) {
                         return Err(format!(
                             "Possible zip bomb: compression ratio {}:{} ({} uncompressed). Use --allow-large to proceed.",
@@ -272,9 +328,13 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 password,
                 selected_entries: entries,
                 overwrite,
+                name_encoding: encoding.into(),
             };
-            let summary = extract_archive(&opts, threads, &tracker, cancel)?;
+            let result = extract_archive(&opts, threads, &tracker, cancel);
             eprintln!();
+            // Before the error: files that were extracted before it can remain.
+            warn_unmarked(&tracker);
+            let summary = result?;
             println!(
                 "Extracted to {} ({}) — {} files ({}) in {} ms ({:.2} MB/s)",
                 summary.output_path.display(),
@@ -283,6 +343,23 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 human_bytes(summary.bytes_processed),
                 summary.elapsed_ms,
                 summary.average_speed_mb_s
+            );
+        }
+        Commands::Utf8Names {
+            archive,
+            output,
+            encoding,
+        } => {
+            let tracker = make_cli_tracker("copy");
+            let summary =
+                save_with_utf8_names(&archive, &output, encoding.into(), false, &tracker, cancel)?;
+            eprintln!();
+            warn_unmarked(&tracker);
+            println!(
+                "Saved {} — {} entries in {} ms",
+                summary.output_path.display(),
+                summary.files_processed,
+                summary.elapsed_ms
             );
         }
         Commands::Test { archive, password } => {
@@ -303,8 +380,9 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             entry,
             password,
             json,
+            encoding,
         } => {
-            let content = preview_entry(&archive, &entry, password.as_deref())?;
+            let content = preview_entry_with(&archive, &entry, password.as_deref(), encoding.into())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&content)?);
             } else {
@@ -327,6 +405,25 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
         }
     };
     Ok(())
+}
+
+/// Names with hidden direction marks can show a false file type.
+fn warn_hidden_direction(listing: &ArchiveListing) {
+    let count = listing.entries.iter().filter(|e| has_hidden_direction(&e.path)).count();
+    if count > 0 {
+        eprintln!(
+            "warning: file names with hidden direction marks: {count}. Check the real file type before you open them."
+        );
+    }
+}
+
+fn warn_unmarked(tracker: &ProgressTracker) {
+    if tracker.unmarked_files() > 0 {
+        eprintln!(
+            "warning: files without the internet mark: {}. Windows will not warn before it opens them.",
+            tracker.unmarked_files()
+        );
+    }
 }
 
 fn make_cli_tracker(op: &str) -> ProgressTracker {

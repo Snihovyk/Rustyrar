@@ -95,6 +95,12 @@ pub fn palette(dark: bool) -> Palette {
 const SYSTEM_BACKDROP_TYPE: u32 = 38;
 #[cfg(windows)]
 const NO_BACKDROP: i32 = 1;
+/// Colour of the 1 px frame that Windows draws around a window.
+#[cfg(windows)]
+const BORDER_COLOR: u32 = 34;
+/// Tells Windows to draw no window frame.
+#[cfg(windows)]
+const COLOR_NONE: i32 = -2;
 
 /// Mica backdrop of a window (Windows 11 22H2 or later).
 #[cfg(windows)]
@@ -113,6 +119,9 @@ impl Backdrop {
             _ => 0,
         };
         let mut backdrop = Self::apply(hwnd, dark);
+        // Windows draws a pale frame around the window after a file or folder
+        // dialog opens and closes. The app draws its own edge, so that frame is off.
+        backdrop.set(BORDER_COLOR, COLOR_NONE);
         // Lets the plain background be checked on Windows 11 too.
         if std::env::var_os("RUSTYRAR_NO_MICA").is_some() {
             backdrop.set(SYSTEM_BACKDROP_TYPE, NO_BACKDROP);
@@ -129,6 +138,7 @@ impl Backdrop {
         let mut backdrop = Self { hwnd, active: false };
         backdrop.set_dark(dark);
         backdrop.set(CORNER_PREFERENCE, ROUND);
+        backdrop.set(BORDER_COLOR, COLOR_NONE);
         backdrop.active = backdrop.set(SYSTEM_BACKDROP_TYPE, MICA);
         backdrop
     }

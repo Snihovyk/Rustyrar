@@ -18,6 +18,7 @@ use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedReader, TrackedWriter};
 use crate::security::{normalize_archive_entry_path, sanitize_extract_path};
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
+use crate::zone_mark::ZoneMark;
 use crate::RustyRarError;
 
 pub fn list_tar(path: &Path, format: ArchiveFormat) -> Result<ArchiveListing, RustyRarError> {
@@ -130,6 +131,7 @@ pub fn create_tar_or_gz(
                 elapsed_ms: snap.elapsed_ms,
                 average_speed_mb_s: snap.speed_mb_s,
                 volume_count,
+                unmarked_files: 0,
             })
         }
         ArchiveFormat::Tar | ArchiveFormat::TarGz => {
@@ -162,6 +164,7 @@ pub fn create_tar_or_gz(
                 elapsed_ms: snap.elapsed_ms,
                 average_speed_mb_s: snap.speed_mb_s,
                 volume_count,
+                unmarked_files: 0,
             })
         }
         _ => Err(RustyRarError::UnsupportedFormat(output_path.display().to_string())),
@@ -199,6 +202,7 @@ pub fn extract_tar(
     format: ArchiveFormat,
     selected: &[String],
     overwrite: bool,
+    mark: &ZoneMark,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
@@ -221,7 +225,7 @@ pub fn extract_tar(
             tracker.set_current_file(&out_name);
             let is_new = !target.exists();
             let mut decoder = GzDecoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?));
-            let mut out = TrackedWriter::new(BufWriter::new(File::create(&target)?), tracker, cancel);
+            let mut out = TrackedWriter::new(BufWriter::new(mark.create_file(&target)?), tracker, cancel);
             let copy_res = io::copy(&mut decoder, &mut out);
             if copy_res.is_err() && cancel.is_cancelled() && is_new {
                 let _ = fs::remove_file(&target);
@@ -239,6 +243,7 @@ pub fn extract_tar(
                 elapsed_ms: snap.elapsed_ms,
                 average_speed_mb_s: snap.speed_mb_s,
                 volume_count: vol_count,
+                unmarked_files: 0,
             })
         }
         ArchiveFormat::Tar => extract_tar_stream(
@@ -248,6 +253,7 @@ pub fn extract_tar(
             vol_count,
             selected,
             overwrite,
+            mark,
             tracker,
             cancel,
         ),
@@ -258,6 +264,7 @@ pub fn extract_tar(
             vol_count,
             selected,
             overwrite,
+            mark,
             tracker,
             cancel,
         ),
@@ -265,7 +272,7 @@ pub fn extract_tar(
             let dec =
                 zstd::stream::read::Decoder::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
             extract_tar_stream(
-                dec, dest_dir, format, vol_count, selected, overwrite, tracker, cancel,
+                dec, dest_dir, format, vol_count, selected, overwrite, mark, tracker, cancel,
             )
         }
         _ => Err(RustyRarError::UnsupportedFormat(
@@ -281,6 +288,7 @@ fn extract_tar_stream<R: Read>(
     volume_count: usize,
     selected: &[String],
     overwrite: bool,
+    mark: &ZoneMark,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
@@ -329,7 +337,7 @@ fn extract_tar_stream<R: Read>(
         }
         let is_new = !target.exists();
 
-        let mut writer = TrackedWriter::new(BufWriter::new(File::create(&target)?), tracker, cancel);
+        let mut writer = TrackedWriter::new(BufWriter::new(mark.create_file(&target)?), tracker, cancel);
         let copy_res = io::copy(&mut entry, &mut writer);
         if copy_res.is_err() && is_new {
             let _ = fs::remove_file(&target);
@@ -349,6 +357,7 @@ fn extract_tar_stream<R: Read>(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,
+        unmarked_files: 0,
     })
 }
 

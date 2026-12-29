@@ -11,6 +11,7 @@ use crate::model::{
 };
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::normalize_archive_entry_path;
+use crate::zone_mark::ZoneMark;
 use crate::RustyRarError;
 
 fn engine() -> PathBuf {
@@ -115,6 +116,7 @@ pub fn list(path: &Path, password: Option<&str>) -> Result<ArchiveListing, Rusty
         folder_count: entries.iter().filter(|e| e.is_dir).count(),
         has_encrypted_entries: entries.iter().any(|e| e.encrypted),
         entries,
+        name_encoding: None,
     })
 }
 
@@ -175,6 +177,7 @@ pub fn extract(
     password: Option<&str>,
     selected: &[String],
     overwrite: bool,
+    mark: &ZoneMark,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
@@ -209,6 +212,13 @@ pub fn extract(
         .arg(archive)
         .args(selected.iter().map(|s| s.trim_end_matches('/')));
     run_prepared(cmd, password, bytes, tracker, cancel)?;
+    // The "from the internet" mark of the archive goes to every extracted file.
+    for e in wanted.iter().filter(|e| !e.is_dir) {
+        let file = dest.join(&e.path);
+        if file.is_file() {
+            mark.apply(&file);
+        }
+    }
     tracker.inc_files(files);
     tracker.finish();
     let elapsed = tracker.elapsed();
@@ -220,6 +230,7 @@ pub fn extract(
         elapsed_ms: elapsed.as_millis() as u64,
         average_speed_mb_s: bytes as f64 / 1_048_576.0 / elapsed.as_secs_f64().max(0.001),
         volume_count: 1,
+        unmarked_files: 0,
     })
 }
 

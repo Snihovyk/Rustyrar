@@ -1,34 +1,43 @@
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::formats::zip_names::{EntryNames, decode_entry_names, is_dir_name};
 use crate::formats::{
     build_listing_from_volumes, collect_input_items, make_entry, matches_selection,
 };
 use crate::model::{
-    ArchiveFormat, ArchiveListing, CompressionLevel, OperationSummary, PreviewContent, TestSummary,
+    ArchiveFormat, ArchiveListing, CompressionLevel, NameEncoding, OperationSummary, PreviewContent,
+    TestSummary,
 };
 use crate::preview::{build_preview, max_preview_bytes_for_entry};
 use crate::progress::{CancelToken, ProgressTracker, TrackedWriter};
 use crate::security::{normalize_archive_entry_path, sanitize_extract_path};
 use crate::volume::{ArchiveSink, MultiVolumeReader, resolve_volume_set};
+use crate::zone_mark::ZoneMark;
 use crate::RustyRarError;
 
-pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, RustyRarError> {
+pub fn list_zip(
+    path: &Path,
+    password: Option<&str>,
+    encoding: NameEncoding,
+) -> Result<ArchiveListing, RustyRarError> {
     let vol_set = resolve_volume_set(path)?;
     let reader = BufReader::new(MultiVolumeReader::open(&vol_set)?);
     let mut archive = ZipArchive::new(reader)?;
+    let EntryNames { names, encoding } = decode_entry_names(&archive, encoding)?;
     let mut entries = Vec::with_capacity(archive.len());
 
-    for i in 0..archive.len() {
+    for (i, name) in names.iter().enumerate() {
         let mut need_decrypt = false;
         let mut meta = match archive.by_index(i) {
             Ok(entry) => Some((
-                entry.name()?.into_owned(),
-                entry.is_dir(),
+                name.clone(),
+                is_dir_name(name),
                 entry.size(),
                 Some(entry.compressed_size()),
                 format_zip_time(entry.last_modified()),
@@ -49,8 +58,8 @@ pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
                     .by_index_decrypt(i, pw.as_bytes())
                     .map_err(map_zip_decrypt_error)?;
                 meta = Some((
-                    entry.name()?.into_owned(),
-                    entry.is_dir(),
+                    name.clone(),
+                    is_dir_name(name),
                     entry.size(),
                     Some(entry.compressed_size()),
                     format_zip_time(entry.last_modified()),
@@ -65,29 +74,23 @@ pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
                 let (raw_name, is_dir, size, compressed_size, modified, method, crc32) =
                     match archive.by_index_data(i) {
                         Ok(e) => (
-                            e.name().map(|c| c.into_owned()).unwrap_or_default(),
-                            e.is_dir(),
+                            name.clone(),
+                            is_dir_name(name),
                             e.size(),
                             Some(e.compressed_size()),
                             format_zip_time(e.last_modified()),
                             Some(format!("{:?}", e.compression())),
                             Some(e.crc32()),
                         ),
-                        Err(_) => {
-                            let name = match archive.name_for_index(i) {
-                                Some(Ok(n)) => n.into_owned(),
-                                _ => String::new(),
-                            };
-                            (
-                                name.clone(),
-                                name.ends_with('/'),
-                                0,
-                                None,
-                                None,
-                                Some("Encrypted".to_owned()),
-                                None,
-                            )
-                        }
+                        Err(_) => (
+                            name.clone(),
+                            is_dir_name(name),
+                            0,
+                            None,
+                            None,
+                            Some("Encrypted".to_owned()),
+                            None,
+                        ),
                     };
                 if let Ok(norm) = normalize_archive_entry_path(&raw_name) {
                     if !norm.is_empty() {
@@ -130,7 +133,9 @@ pub fn list_zip(path: &Path, password: Option<&str>) -> Result<ArchiveListing, R
         }
     }
 
-    build_listing_from_volumes(&vol_set, ArchiveFormat::Zip, entries)
+    let mut listing = build_listing_from_volumes(&vol_set, ArchiveFormat::Zip, entries)?;
+    listing.name_encoding = encoding;
+    Ok(listing)
 }
 
 enum PreparedZipPayload {
@@ -264,6 +269,7 @@ pub fn create_zip(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count,
+        unmarked_files: 0,
     })
 }
 
@@ -275,6 +281,8 @@ pub fn extract_zip(
     password: Option<&str>,
     selected: &[String],
     overwrite: bool,
+    encoding: NameEncoding,
+    mark: &ZoneMark,
     threads: usize,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
@@ -286,14 +294,16 @@ pub fn extract_zip(
     let mut partial_guard = super::PartialFileGuard::new(cancel.clone());
 
     let mut index_archive = ZipArchive::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
+    let names = decode_entry_names(&index_archive, encoding)?.names;
     let mut file_indices: Vec<usize> = Vec::new();
     let mut total_bytes = 0u64;
+    let mut targets: HashSet<String> = HashSet::new();
 
-    for i in 0..index_archive.len() {
+    for (i, raw_name) in names.iter().enumerate() {
         cancel.check()?;
         let mut need_decrypt = false;
         let basic = match index_archive.by_index(i) {
-            Ok(e) => Some((e.name()?.into_owned(), e.is_dir(), e.size())),
+            Ok(e) => Some(e.size()),
             Err(zip::result::ZipError::UnsupportedArchive(_)) => {
                 need_decrypt = true;
                 None
@@ -301,21 +311,22 @@ pub fn extract_zip(
             Err(e) => return Err(e.into()),
         };
 
-        let (raw_name, is_dir, size) = if need_decrypt {
+        let size = if need_decrypt {
             let pw = password.ok_or(RustyRarError::PasswordRequired)?;
             let e = index_archive
                 .by_index_decrypt(i, pw.as_bytes())
                 .map_err(map_zip_decrypt_error)?;
-            (e.name()?.into_owned(), e.is_dir(), e.size())
+            e.size()
         } else {
             basic.ok_or_else(|| RustyRarError::InvalidInput("missing zip entry metadata".to_owned()))?
         };
 
-        let norm = normalize_archive_entry_path(&raw_name)?;
+        let is_dir = is_dir_name(raw_name);
+        let norm = normalize_archive_entry_path(raw_name)?;
         if norm.is_empty() || !matches_selection(&norm, selected) {
             continue;
         }
-        let target = sanitize_extract_path(dest_dir, &raw_name)?;
+        let target = sanitize_extract_path(dest_dir, raw_name)?;
         if is_dir {
             fs::create_dir_all(&target)?;
         } else {
@@ -324,6 +335,13 @@ pub fn extract_zip(
             }
             if target.exists() && !overwrite {
                 return Err(RustyRarError::AlreadyExists(target.display().to_string()));
+            }
+            // Some encodings have two codes for one character, so different entries can get the
+            // same name. One of them would be lost.
+            if let Some(name) = targets.replace(norm) {
+                return Err(RustyRarError::InvalidInput(format!(
+                    "two files in the archive have the name '{name}' with this name encoding"
+                )));
             }
             if !target.exists() {
                 partial_guard.track(target.clone());
@@ -370,14 +388,14 @@ pub fn extract_zip(
                         }
                     };
 
-                    let raw_name = entry.name()?.into_owned();
-                    let target = sanitize_extract_path(dest_dir, &raw_name)?;
-                    tracker.set_current_file(&raw_name);
+                    let raw_name = &names[idx];
+                    let target = sanitize_extract_path(dest_dir, raw_name)?;
+                    tracker.set_current_file(raw_name);
                     if let Some(parent) = target.parent() {
                         fs::create_dir_all(parent)?;
                     }
                     let mut writer = TrackedWriter::new(
-                        BufWriter::with_capacity(1024 * 1024, File::create(&target)?),
+                        BufWriter::with_capacity(1024 * 1024, mark.create_file(&target)?),
                         tracker,
                         cancel,
                     );
@@ -407,6 +425,7 @@ pub fn extract_zip(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count: vol_set.volume_count(),
+        unmarked_files: 0,
     })
 }
 
@@ -419,12 +438,13 @@ pub fn test_zip(
     cancel.check()?;
     let vol_set = resolve_volume_set(archive_path)?;
     let mut archive = ZipArchive::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
+    let names = decode_entry_names(&archive, NameEncoding::Auto)?.names;
     let total_files = archive.len() as u64;
     tracker.set_totals(total_files, 0);
     let mut tested = 0u64;
     let mut bytes = 0u64;
 
-    for i in 0..archive.len() {
+    for (i, raw_name) in names.iter().enumerate() {
         cancel.check()?;
         let mut entry = if let Some(pw) = password {
             archive
@@ -439,10 +459,9 @@ pub fn test_zip(
                 Err(e) => return Err(e.into()),
             }
         };
-        let raw_name = entry.name()?.into_owned();
-        let _ = normalize_archive_entry_path(&raw_name)?;
-        tracker.set_current_file(&raw_name);
-        if !entry.is_dir() {
+        let _ = normalize_archive_entry_path(raw_name)?;
+        tracker.set_current_file(raw_name);
+        if !is_dir_name(raw_name) {
             let mut sink = TrackedWriter::new(io::sink(), tracker, cancel);
             bytes = bytes.saturating_add(io::copy(&mut entry, &mut sink)?);
             tested += 1;
@@ -465,18 +484,17 @@ pub fn preview_zip(
     archive_path: &Path,
     entry_path: &str,
     password: Option<&str>,
+    encoding: NameEncoding,
 ) -> Result<PreviewContent, RustyRarError> {
     let target_norm = normalize_archive_entry_path(entry_path)?;
     let max_bytes = max_preview_bytes_for_entry(&target_norm);
     let vol_set = resolve_volume_set(archive_path)?;
     let mut archive = ZipArchive::new(BufReader::new(MultiVolumeReader::open(&vol_set)?))?;
 
-    for i in 0..archive.len() {
-        let name_matches = matches!(
-            archive.name_for_index(i),
-            Some(Ok(n)) if normalize_archive_entry_path(n.as_ref()).is_ok_and(|norm| norm == target_norm)
-        );
-        if !name_matches {
+    let names = decode_entry_names(&archive, encoding)?.names;
+
+    for (i, name) in names.iter().enumerate() {
+        if !normalize_archive_entry_path(name).is_ok_and(|norm| norm == target_norm) {
             continue;
         }
         let entry = if let Some(pw) = password {
@@ -493,7 +511,7 @@ pub fn preview_zip(
             }
         };
 
-        if entry.is_dir() {
+        if is_dir_name(name) {
             return Err(RustyRarError::InvalidInput(
                 "cannot preview a directory entry".to_owned(),
             ));

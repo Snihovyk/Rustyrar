@@ -14,6 +14,7 @@ use crate::preview::build_preview;
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::{normalize_archive_entry_path, sanitize_extract_path};
 use crate::volume::{MultiVolumeReader, VolumeKind, VolumeSet, resolve_volume_set};
+use crate::zone_mark::ZoneMark;
 use crate::RustyRarError;
 
 /// Prepare a filesystem path that UnRAR's native C engine can open directly.
@@ -294,6 +295,7 @@ pub fn extract_rar(
     password: Option<&str>,
     selected: &[String],
     overwrite: bool,
+    mark: &ZoneMark,
     tracker: &ProgressTracker,
     cancel: &CancelToken,
 ) -> Result<OperationSummary, RustyRarError> {
@@ -343,7 +345,7 @@ pub fn extract_rar(
             partial_paths.push(target.clone());
         }
 
-        let file = File::create(&target)?;
+        let file = mark.create_file(&target)?;
         let mut sink = StreamSink {
             tracker,
             cancel,
@@ -385,6 +387,7 @@ pub fn extract_rar(
         elapsed_ms: snap.elapsed_ms,
         average_speed_mb_s: snap.speed_mb_s,
         volume_count: vol_set.volume_count(),
+        unmarked_files: 0,
     })
 }
 

@@ -226,6 +226,9 @@ static UK: &[(&str, &str)] = &[
     ("Could not unpack every file, so the archive was not changed.", "Не вдалося розпакувати всі файли, тому архів не змінено."),
     ("Preparing drag...", "Підготовка до перетягування..."),
     ("The files are ready. Drag them again.", "Файли готові. Перетягніть їх ще раз."),
+    ("Drag finished. Check the folder you dropped into.", "Перетягування завершено. Перевірте папку, куди ви відпустили файли."),
+    ("Drag canceled: no drop target.", "Перетягування скасовано."),
+    ("Files copied to the clipboard.", "Файли скопійовано в буфер обміну."),
     ("File", "Файл"),
     ("Options", "Параметри"),
     ("Exit", "Вийти"),
@@ -366,6 +369,18 @@ static UK: &[(&str, &str)] = &[
     ("Remove", "Видалити"),
     ("Minimize", "Згорнути"),
     ("Maximize", "Розгорнути"),
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "Імена файлів із прихованими знаками напрямку: {}. Перш ніж відкривати, перевірте справжній тип файлу.",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "Файли без позначки «з інтернету»: {}. Windows не попередить перед їх відкриттям.",
+    ),
+    ("File name encoding", "Кодування імен файлів"),
+    ("Automatic", "Автоматично"),
+    ("Save a copy with UTF-8 names", "Зберегти копію з іменами UTF-8"),
+    ("Saving a copy with UTF-8 names...", "Збереження копії з іменами UTF-8…"),
 ];
 
 static ES: &[(&str, &str)] = &[
@@ -510,6 +525,18 @@ static ES: &[(&str, &str)] = &[
     ("Minimize", "Minimizar"),
     ("Maximize", "Maximizar"),
 
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "Nombres de archivo con marcas de dirección ocultas: {}. Comprueba el tipo real antes de abrirlos.",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "Archivos sin la marca de Internet: {}. Windows no avisará antes de abrirlos.",
+    ),
+    ("File name encoding", "Codificación de nombres"),
+    ("Automatic", "Automática"),
+    ("Save a copy with UTF-8 names", "Guardar una copia con nombres UTF-8"),
+    ("Saving a copy with UTF-8 names...", "Guardando una copia con nombres UTF-8..."),
 ];
 
 static TR: &[(&str, &str)] = &[
@@ -654,6 +681,18 @@ static TR: &[(&str, &str)] = &[
     ("Minimize", "Simge durumuna küçült"),
     ("Maximize", "Ekranı kapla"),
 
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "Gizli yön işareti içeren dosya adları: {}. Açmadan önce gerçek dosya türünü denetleyin.",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "İnternet işareti olmayan dosyalar: {}. Windows bunları açmadan önce uyarmaz.",
+    ),
+    ("File name encoding", "Dosya adı kodlaması"),
+    ("Automatic", "Otomatik"),
+    ("Save a copy with UTF-8 names", "UTF-8 adlarla kopyasını kaydet"),
+    ("Saving a copy with UTF-8 names...", "UTF-8 adlarla kopya kaydediliyor..."),
 ];
 
 static DE: &[(&str, &str)] = &[
@@ -798,6 +837,18 @@ static DE: &[(&str, &str)] = &[
     ("Minimize", "Minimieren"),
     ("Maximize", "Maximieren"),
 
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "Dateinamen mit versteckten Richtungszeichen: {}. Prüfen Sie vor dem Öffnen den tatsächlichen Dateityp.",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "Dateien ohne Internet-Markierung: {}. Windows warnt vor dem Öffnen nicht.",
+    ),
+    ("File name encoding", "Kodierung der Dateinamen"),
+    ("Automatic", "Automatisch"),
+    ("Save a copy with UTF-8 names", "Kopie mit UTF-8-Namen speichern"),
+    ("Saving a copy with UTF-8 names...", "Kopie mit UTF-8-Namen wird gespeichert..."),
 ];
 
 static FR: &[(&str, &str)] = &[
@@ -942,6 +993,18 @@ static FR: &[(&str, &str)] = &[
     ("Minimize", "Réduire"),
     ("Maximize", "Agrandir"),
 
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "Noms de fichiers avec des marques de direction cachées : {}. Vérifiez leur vrai type avant de les ouvrir.",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "Fichiers sans la marque Internet : {}. Windows n’avertira pas avant de les ouvrir.",
+    ),
+    ("File name encoding", "Encodage des noms de fichiers"),
+    ("Automatic", "Automatique"),
+    ("Save a copy with UTF-8 names", "Enregistrer une copie avec des noms UTF-8"),
+    ("Saving a copy with UTF-8 names...", "Enregistrement d'une copie avec des noms UTF-8..."),
 ];
 
 static PT: &[(&str, &str)] = &[
@@ -1086,6 +1149,18 @@ static PT: &[(&str, &str)] = &[
     ("Minimize", "Minimizar"),
     ("Maximize", "Maximizar"),
 
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "Nomes de arquivo com marcas de direção ocultas: {}. Confira o tipo real antes de abri-los.",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "Arquivos sem a marca da Internet: {}. O Windows não avisará antes de abri-los.",
+    ),
+    ("File name encoding", "Codificação dos nomes"),
+    ("Automatic", "Automática"),
+    ("Save a copy with UTF-8 names", "Salvar uma cópia com nomes UTF-8"),
+    ("Saving a copy with UTF-8 names...", "Salvando uma cópia com nomes UTF-8..."),
 ];
 
 static RU: &[(&str, &str)] = &[
@@ -1230,6 +1305,18 @@ static RU: &[(&str, &str)] = &[
     ("Minimize", "Свернуть"),
     ("Maximize", "Развернуть"),
 
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "Имена файлов со скрытыми знаками направления: {}. Перед открытием проверьте настоящий тип файла.",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "Файлы без метки «из интернета»: {}. Windows не предупредит перед их открытием.",
+    ),
+    ("File name encoding", "Кодировка имён файлов"),
+    ("Automatic", "Автоматически"),
+    ("Save a copy with UTF-8 names", "Сохранить копию с именами в UTF-8"),
+    ("Saving a copy with UTF-8 names...", "Сохранение копии с именами в UTF-8..."),
 ];
 
 static ZH_HANT: &[(&str, &str)] = &[
@@ -1374,6 +1461,19 @@ static ZH_HANT: &[(&str, &str)] = &[
     ("Minimize", "最小化"),
     ("Maximize", "最大化"),
 
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "檔名含有隱藏的方向控制字元：{} 個。開啟前請確認真正的檔案類型。",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "沒有「來自網路」標記的檔案：{} 個。Windows 開啟前不會警告。",
+    ),
+    ("File name encoding", "檔名編碼"),
+    ("Automatic", "自動"),
+    ("Save a copy with UTF-8 names", "另存檔名為 UTF-8 的複本"),
+    ("Saving a copy with UTF-8 names...", "正在另存檔名為 UTF-8 的複本..."),
+    ("Big5-UAO", "Big5（Unicode 補完計畫）"),
 ];
 
 static ZH_HANS: &[(&str, &str)] = &[
@@ -1518,6 +1618,19 @@ static ZH_HANS: &[(&str, &str)] = &[
     ("Minimize", "最小化"),
     ("Maximize", "最大化"),
 
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "文件名含有隐藏的方向控制字符：{} 个。打开前请确认真正的文件类型。",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "没有“来自网络”标记的文件：{} 个。Windows 打开前不会警告。",
+    ),
+    ("File name encoding", "文件名编码"),
+    ("Automatic", "自动"),
+    ("Save a copy with UTF-8 names", "另存文件名为 UTF-8 的副本"),
+    ("Saving a copy with UTF-8 names...", "正在另存文件名为 UTF-8 的副本..."),
+    ("Big5-UAO", "Big5（Unicode 补完计划）"),
 ];
 
 static JA: &[(&str, &str)] = &[
@@ -1662,6 +1775,19 @@ static JA: &[(&str, &str)] = &[
     ("Minimize", "最小化"),
     ("Maximize", "最大化"),
 
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "隠れた方向制御文字を含むファイル名：{} 件。開く前に実際のファイルの種類を確認してください。",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "「インターネットから取得」の印がないファイル：{} 件。開くときに Windows の警告は出ません。",
+    ),
+    ("File name encoding", "ファイル名の文字コード"),
+    ("Automatic", "自動"),
+    ("Save a copy with UTF-8 names", "ファイル名を UTF-8 にしたコピーを保存"),
+    ("Saving a copy with UTF-8 names...", "ファイル名を UTF-8 にしたコピーを保存中..."),
+    ("Big5-UAO", "Big5（Unicode 補完計画）"),
 ];
 
 static ID: &[(&str, &str)] = &[
@@ -1819,6 +1945,18 @@ static ID: &[(&str, &str)] = &[
     ("Minimize", "Minimalkan"),
     ("Maximize", "Maksimalkan"),
     ("Archive created. The original files were not deleted.", "Arsip dibuat. Berkas asli tidak dihapus."),
+    (
+        "File names with hidden direction marks: {}. Check the real file type before you open them.",
+        "Nama berkas dengan tanda arah tersembunyi: {}. Periksa jenis berkas sebenarnya sebelum membukanya.",
+    ),
+    (
+        "Files without the internet mark: {}. Windows will not warn before it opens them.",
+        "Berkas tanpa tanda internet: {}. Windows tidak akan memperingatkan sebelum membukanya.",
+    ),
+    ("File name encoding", "Pengodean nama berkas"),
+    ("Automatic", "Otomatis"),
+    ("Save a copy with UTF-8 names", "Simpan salinan dengan nama UTF-8"),
+    ("Saving a copy with UTF-8 names...", "Menyimpan salinan dengan nama UTF-8..."),
 ];
 
 #[cfg(test)]
