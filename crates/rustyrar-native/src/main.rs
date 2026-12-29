@@ -4479,9 +4479,23 @@ impl RustyRarApp {
             }
             return;
         }
-        if self.update_info.as_ref().is_some_and(|i| i.update_available) {
-            let ask = i18n::tr(lang, "Ask Claude to move your changes to this version.");
-            ui.label(RichText::new(ask).size(13.0).color(p.sub));
+        let Some(info) = self.update_info.clone().filter(|i| i.update_available && !self.update_checking) else {
+            return;
+        };
+        if let (Some(url), Some(name)) = (info.installer_url, info.installer_name) {
+            let install = i18n::tr(lang, "Download & Install Update");
+            if mica::button(ui, p, install, None, Kind::Primary, true, 0.0).clicked() {
+                match updater::download_and_launch_installer(&url, &name, info.checksums_url.as_deref()) {
+                    Ok(_) => ui.ctx().send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close),
+                    Err(e) => self.update_error = Some(e),
+                }
+            }
+        }
+        // Manual download that does not use the in-app downloader.
+        let release_url = info.release_url.clone();
+        let manual = i18n::tr(lang, "Download from GitHub");
+        if mica::button(ui, p, manual, None, Kind::Normal, true, 0.0).clicked() {
+            updater::open_url(&release_url);
         }
     }
 }
