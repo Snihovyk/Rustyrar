@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod context_menu;
 #[cfg(windows)]
+#[cfg(windows)]
+mod drag_hold;
 mod drag_out;
 #[cfg(windows)]
 mod shell_open;
@@ -116,6 +118,8 @@ fn cleanup_own_open_dir() {
 /// Commands of the toolbar, the menus and the details panel.
 #[derive(Clone, Copy)]
 enum Action {
+    /// Drag from a row while the button is held.
+    DragHold,
     OpenEntry,
     Add,
     Open,
@@ -683,6 +687,9 @@ struct RustyRarApp {
     quick_close_at: Option<std::time::Instant>,
     /// True while the drag-out extraction runs and its progress window shows.
     drag_out_active: bool,
+    drag_out_ready: Option<Vec<PathBuf>>,
+    drag_key: Option<(PathBuf, Vec<String>)>,
+    drag_rx: Option<std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
     /// Result of adding dropped files to the open archive.
     add_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     /// File picked by a double click, and the one being unpacked to open.
@@ -797,6 +804,9 @@ impl RustyRarApp {
             })),
             quick_close_at: None,
             drag_out_active: false,
+            drag_out_ready: None,
+            drag_key: None,
+            drag_rx: None,
             add_rx: None,
             open_request: None,
             entry_rx: None,
@@ -1065,7 +1075,7 @@ impl RustyRarApp {
             } => self.start_extract(archive, target, entries, overwrite),
             PasswordRetry::Test(path) => self.start_test(path),
             #[cfg(windows)]
-            PasswordRetry::Drag(path) => self.start_drag_out(path),
+            PasswordRetry::Drag(path) => self.start_drag_hold(path),
             PasswordRetry::Unlock(path) => self.check_password(path),
             #[cfg(windows)]
             PasswordRetry::OpenEntry(path, entry) => self.start_open_entry(path, entry),
@@ -1815,6 +1825,145 @@ impl RustyRarApp {
                 if password_issue(&e).is_some() {
                     self.archive_password.clear();
                     let retry = job.map(|(a, n)| PasswordRetry::OpenEntry(a, n));
+                    self.handle_op_error(e, retry);
+                } else {
+                    self.toast = Some(e);
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Extracts the selection to a temp folder in the background, so the
+    /// progress box keeps drawing, then hands the files to a Windows drag.
+    #[cfg(windows)]
+    fn start_drag_hold(&mut self, archive_path: PathBuf) {
+        let mut entries = self.selection_for_extract();
+        entries.sort();
+        if entries.is_empty() {
+            return;
+        }
+        // Ask first: several selected files have no preview that would ask.
+        let locked = self.listing.as_ref().is_some_and(|l| {
+            l.entries.iter().any(|e| {
+                e.encrypted
+                    && entries.iter().any(|s| {
+                        let s = s.trim_end_matches('/');
+                        e.path == s || e.path.starts_with(&format!("{s}/"))
+                    })
+            })
+        });
+        if locked && self.archive_password.is_empty() {
+            self.password_prompt = Some(PasswordPrompt {
+                retry: PasswordRetry::Drag(archive_path),
+                wrong: false,
+                input: String::new(),
+                visible: false,
+                focused: false,
+            });
+            return;
+        }
+        let key = (archive_path.clone(), entries.clone());
+        // Already extracted for this selection: drag at once.
+        if self.drag_key.as_ref() == Some(&key) {
+            if let Some(files) = &self.drag_out_ready {
+                if files.iter().all(|f| f.exists()) {
+                    if let Err(e) = drag_hold::do_drag(files) {
+                        self.toast = Some(e);
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(ratio) = self.zip_bomb_ratio(&archive_path) {
+            self.toast = Some(format!("Possible zip bomb ({}:1). Drag aborted.", ratio));
+            return;
+        }
+        let temp_dir = drag_temp_dir();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let password = if self.archive_password.is_empty() { None } else { Some(self.archive_password.clone()) };
+        self.drag_out_ready = None;
+        let name_encoding = self.encoding_for(&archive_path);
+        self.drag_key = Some(key);
+        self.toast = None;
+        self.cancel = CancelToken::new();
+        let cancel = self.cancel.clone();
+        let shared = self.shared.clone();
+        {
+            let mut s = shared.lock().unwrap();
+            s.busy = true;
+            s.done = false;
+            s.had_error = false;
+            s.progress_pct = 0.0;
+            s.files_done = 0;
+            s.files_total = 0;
+            s.bytes_done = 0;
+            s.bytes_total = 0;
+            s.speed_mb_s = 0.0;
+            s.eta_ms = None;
+            s.elapsed_ms = 0;
+            s.current_file.clear();
+            s.status = i18n::tr(self.language, "Preparing drag...").to_owned();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.drag_rx = Some(rx);
+        thread::spawn(move || {
+            let tracker = Self::make_tracker("extract", shared.clone());
+            let opts = ExtractOptions {
+                archive_path,
+                target: ExtractTarget::Custom(temp_dir.clone()),
+                password,
+                selected_entries: entries.clone(),
+                overwrite: true,
+                name_encoding,
+            };
+            let res = extract_archive(&opts, 0, &tracker, &cancel)
+                .map(|_| {
+                    // Only plain relative names, so a drag never leaves the temp folder.
+                    entries
+                        .iter()
+                        .map(|e| PathBuf::from(e.trim_end_matches('/').replace('/', "\\")))
+                        .filter(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+                        .map(|p| temp_dir.join(p))
+                        .filter(|p| p.exists())
+                        .collect::<Vec<PathBuf>>()
+                })
+                .map_err(|e| e.to_string());
+            shared.lock().unwrap().busy = false;
+            let _ = tx.send(res);
+        });
+    }
+
+    /// Takes the result of the background extraction. Starts the drag if the
+    /// mouse button is still held, else asks to drag the file once more.
+    #[cfg(windows)]
+    fn poll_drag(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.drag_rx else {
+            return;
+        };
+        let Ok(res) = rx.try_recv() else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            return;
+        };
+        self.drag_rx = None;
+        match res {
+            Ok(files) if !files.is_empty() => {
+                if drag_hold::button_down() {
+                    if let Err(e) = drag_hold::do_drag(&files) {
+                        self.toast = Some(e);
+                    }
+                } else {
+                    let msg = i18n::tr(self.language, "The files are ready. Drag them again.");
+                    self.toast = Some(msg.to_owned());
+                }
+                self.drag_out_ready = Some(files);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                // A missing or wrong password opens the password box again.
+                let retry = self.drag_key.take().map(|(archive, _)| PasswordRetry::Drag(archive));
+                if password_issue(&e).is_some() {
                     self.handle_op_error(e, retry);
                 } else {
                     self.toast = Some(e);
@@ -2740,6 +2889,8 @@ impl RustyRarApp {
             #[cfg(windows)]
             (Action::DragOut, Some(a)) => self.start_drag_out(a),
             #[cfg(windows)]
+            (Action::DragHold, Some(a)) => self.start_drag_hold(a),
+            #[cfg(windows)]
             (Action::OpenEntry, Some(a)) => {
                 if let Some(entry) = self.open_request.take() {
                     self.start_open_entry(a, entry);
@@ -3134,7 +3285,7 @@ impl RustyRarApp {
                             self.selected.insert(row.full_path.clone());
                             self.select_anchor = Some(row.full_path.clone());
                         }
-                        action = Some(Action::DragOut);
+                        action = Some(Action::DragHold);
                     }
                     resp.context_menu(|ui| {
                         for (label, act) in
@@ -3367,6 +3518,8 @@ impl RustyRarApp {
             self.overwrite_dialog(ctx, &p);
         }
         self.poll_add(ctx);
+        #[cfg(windows)]
+        self.poll_drag(ctx);
         #[cfg(windows)]
         self.poll_entry(ctx);
         self.draw_progress_overlay(ctx, &p);
@@ -4326,23 +4479,9 @@ impl RustyRarApp {
             }
             return;
         }
-        let Some(info) = self.update_info.clone().filter(|i| i.update_available && !self.update_checking) else {
-            return;
-        };
-        if let (Some(url), Some(name)) = (info.installer_url, info.installer_name) {
-            let install = i18n::tr(lang, "Download & Install Update");
-            if mica::button(ui, p, install, None, Kind::Primary, true, 0.0).clicked() {
-                match updater::download_and_launch_installer(&url, &name, info.checksums_url.as_deref()) {
-                    Ok(_) => ui.ctx().send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close),
-                    Err(e) => self.update_error = Some(e),
-                }
-            }
-        }
-        // Manual download that does not use the in-app downloader.
-        let release_url = info.release_url.clone();
-        let manual = i18n::tr(lang, "Download from GitHub");
-        if mica::button(ui, p, manual, None, Kind::Normal, true, 0.0).clicked() {
-            updater::open_url(&release_url);
+        if self.update_info.as_ref().is_some_and(|i| i.update_available) {
+            let ask = i18n::tr(lang, "Ask Claude to move your changes to this version.");
+            ui.label(RichText::new(ask).size(13.0).color(p.sub));
         }
     }
 }

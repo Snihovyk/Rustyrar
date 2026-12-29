@@ -219,6 +219,7 @@ pub fn trf(lang: Language, key: &str, args: &[&str]) -> String {
 }
 
 static UK: &[(&str, &str)] = &[
+    ("Ask Claude to move your changes to this version.", "Не встановлюйте її напряму. Попросіть Claude перенести ваші зміни на цю версію."),
     ("{} is a program. Run it only if you trust this archive. Run?", "{} — це програма. Запускайте, лише якщо довіряєте цьому архіву. Запустити?"),
     ("Windows could not open this file.", "Windows не змогла відкрити цей файл."),
     ("Cannot add files to an encrypted or split archive.", "Не можна додати файли в зашифрований або розділений архів."),
