@@ -218,7 +218,21 @@ fn has_dense_high_bytes(names: &[Vec<u8>], reach: usize, min_run: usize) -> bool
 #[cfg(windows)]
 fn system_encoding() -> Option<&'static Encoding> {
     // SAFETY: GetOEMCP takes no arguments and only reads a system setting.
-    match unsafe { windows_sys::Win32::Globalization::GetOEMCP() } {
+    let oem = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+    encoding_for_code_page(oem, locale_code_page)
+}
+
+/// `oem` is the code page that programs get. With the Windows option "Use Unicode UTF-8 for
+/// worldwide language support" that is UTF-8, which says nothing about old names, so the code
+/// page of the system locale is used instead.
+#[cfg(windows)]
+fn encoding_for_code_page(
+    oem: u32,
+    locale: impl FnOnce() -> Option<u32>,
+) -> Option<&'static Encoding> {
+    use windows_sys::Win32::Globalization::CP_UTF8;
+    let code_page = if oem == CP_UTF8 { locale()? } else { oem };
+    match code_page {
         950 => Some(BIG5),
         936 => Some(GBK),
         932 => Some(SHIFT_JIS),
@@ -226,6 +240,26 @@ fn system_encoding() -> Option<&'static Encoding> {
         866 => Some(IBM866),
         _ => None,
     }
+}
+
+/// OEM code page of the system locale. The UTF-8 option does not change it.
+#[cfg(windows)]
+fn locale_code_page() -> Option<u32> {
+    use windows_sys::Win32::Globalization::{
+        GetLocaleInfoEx, LOCALE_IDEFAULTCODEPAGE, LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_RETURN_NUMBER,
+    };
+    let mut code_page = 0u32;
+    // SAFETY: with LOCALE_RETURN_NUMBER the call writes one u32, whose size is given in UTF-16
+    // units, and the name is a constant that ends in a null.
+    let written = unsafe {
+        GetLocaleInfoEx(
+            LOCALE_NAME_SYSTEM_DEFAULT,
+            LOCALE_IDEFAULTCODEPAGE | LOCALE_RETURN_NUMBER,
+            (&raw mut code_page).cast(),
+            (size_of::<u32>() / size_of::<u16>()) as i32,
+        )
+    };
+    (written != 0).then_some(code_page)
 }
 
 /// The encoding that Windows tools use for the language of this system, if it is one we detect.
@@ -358,6 +392,29 @@ mod tests {
         assert_eq!(encoding_for_locale("ja_JP"), Some(SHIFT_JIS));
         assert_eq!(encoding_for_locale("de_DE.UTF-8"), None);
         assert_eq!(encoding_for_locale("C"), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn utf8_code_page_falls_back_to_the_locale() {
+        assert_eq!(encoding_for_code_page(65001, || Some(950)), Some(BIG5));
+        assert_eq!(encoding_for_code_page(65001, || Some(932)), Some(SHIFT_JIS));
+        assert_eq!(encoding_for_code_page(65001, || Some(437)), None);
+        assert_eq!(encoding_for_code_page(65001, || None), None);
+        // Any other code page is the answer itself.
+        assert_eq!(encoding_for_code_page(950, || Some(932)), Some(BIG5));
+        assert_eq!(encoding_for_code_page(437, || Some(950)), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_locale_and_the_code_page_agree() {
+        assert!(locale_code_page().is_some());
+        // SAFETY: as in system_encoding.
+        if unsafe { windows_sys::Win32::Globalization::GetOEMCP() } != 65001 {
+            let from_locale = encoding_for_code_page(65001, locale_code_page);
+            assert_eq!(from_locale, system_encoding());
+        }
     }
 
     #[test]
